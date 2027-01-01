@@ -29,6 +29,7 @@ code to put in it, not before; the epic in brackets is the work that fills it.
 ```
 src/
   main.zig        the entry point, and nothing else
+  root.zig        the modules gathered, so tests/ can reach them
   view/           the window: the map, the side panel, the table  [E4 E5 E6]
     App.zig       app state, messages and the screen
   docker/         the Engine API client over the unix socket      [E2]
@@ -37,15 +38,25 @@ src/
   actions/        the planner, the diff and the safety rules      [E7]
   store/          settings, saved views, the activity log         [E1]
   commands/       the command palette's registry                  [E1]
+tests/
+  all.zig         every test file, in one root
+  docker/         mirrors src/docker/, one file per source file
+    testdata/     recorded engine replies
+  graph/  store/  view/
 docs/
   spec.md         the original product spec, pre-zui
   architecture.md this file
 ```
 
-Two rules about that tree:
+Three rules about that tree:
 
-- **Only `main.zig` and `view/` exist today.** The rest are named so that code lands in an obvious place,
+- **Not every folder exists today.** The rest are named so that code lands in an obvious place,
   not so that empty files exist. `zig build test` runs every test in what is there.
+- **Tests live in `tests/`, mirroring `src/`.** `tests/graph/Graph.zig` covers `src/graph/Graph.zig`,
+  and recorded engine replies sit under `tests/docker/testdata/`. A test reaches its subject as
+  `melocal.graph.Graph`, through `src/root.zig`, so it sees only what is `pub` — which is the cost of
+  this layout and also a useful check, since a test that needs a private function is usually testing
+  the wrong thing. A handful of declarations are `pub` for no other reason, each saying so.
 - **`view/` never talks to an engine.** It reads the graph and sends messages; `docker/` and `kube/` are
   reached through `actions/`, so there is one place where the safety rules are enforced and one place
   that knows the equivalent command. This is the one piece of the spec's two-process design worth keeping

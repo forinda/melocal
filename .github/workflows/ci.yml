@@ -24,7 +24,7 @@ jobs:
         with:
           version: 0.17.0
       - name: Format
-        run: zig fmt --check src build.zig
+        run: zig fmt --check src tests build.zig
       - name: Build
         run: zig build --summary all
       - name: Test

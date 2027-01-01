@@ -29,23 +29,3 @@ pub fn main(init: std.process.Init) !void {
 
     try ui.run(init.io, &window, &app, App.build);
 }
-
-test {
-    std.testing.refAllDecls(@This());
-    _ = App;
-    _ = @import("view/commands.zig");
-    _ = @import("store/settings.zig");
-    _ = @import("store/metrics.zig");
-    _ = @import("store/activity.zig");
-    _ = @import("graph/model.zig");
-    _ = @import("graph/Graph.zig");
-    _ = @import("graph/docker.zig");
-    _ = @import("docker/Client.zig");
-    _ = @import("docker/model.zig");
-    _ = @import("docker/ports.zig");
-    _ = @import("docker/chunks.zig");
-    _ = @import("docker/stream.zig");
-    _ = @import("docker/events.zig");
-    _ = @import("docker/stats.zig");
-    _ = @import("docker/logs.zig");
-}
