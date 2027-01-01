@@ -1,0 +1,81 @@
+[
+ {
+  "Containers": 1,
+  "Created": 1797822946,
+  "Id": "sha256:41e6f1a96e65f93bcdb90f38543dd167350b8a7f37ab59add1ca86d9032dfb14",
+  "Labels": {
+   "dev.containers.id": "typescript-node",
+   "dev.containers.release": "v0.4.39",
+   "dev.containers.source": "https://github.com/devcontainers/images",
+   "dev.containers.timestamp": "Fri, 20 Nov 2026 16:49:50 GMT",
+   "dev.containers.variant": "24-bookworm",
+   "devcontainer.metadata": "[ {\"id\":\"ghcr.io/devcontainers/features/common-utils:2\"}, {\"id\":\"ghcr.io/devcontainers/features/git:1\",\"customizations\":{\"vscode\":{\"settings\":{\"github.copilot.chat.codeGeneration.instructions\":[{\"text\":\"This dev container includes an up-to-date version of Git, built from source as needed, pre-installed and available on the `PATH`.\"}]}}}}, {\"id\":\"ghcr.io/devcontainers/features/node:2\",\"customizations\":{\"vscode\":{\"extensions\":[\"dbaeumer.vscode-eslint\"],\"settings\":{\"github.copilot.chat.codeGeneration.instructions\":[{\"text\":\"This dev container includes `node`, `npm` and `eslint` pre-installed and available on the `PATH` for Node.js and JavaScript development.\"}]}}}}, {\"customizations\":{\"vscode\":{\"extensions\":[\"dbaeumer.vscode-eslint\"]}},\"remoteUser\":\"node\"}, {\"id\":\"ghcr.io/devcontainers/features/git:1\",\"customizations\":{\"vscode\":{\"settings\":{\"github.copilot.chat.codeGeneration.instructions\":[{\"text\":\"This dev container includes an up-to-date version of Git, built from source as needed, pre-installed and available on the `PATH`.\"}]}}}}, {\"customizations\":{\"vscode\":{\"extensions\":[\"dbaeumer.vscode-eslint\"],\"settings\":{\"github.copilot.chat.codeGeneration.instructions\":[{\"text\":\"This dev container includes the TypeScript compiler (`tsc`) pre-installed and available on the `PATH` for TypeScript development.\"}]}}},\"remoteUser\":\"node\"}, {\"id\":\"ghcr.io/devcontainers/features/desktop-lite:\",\"init\":true,\"entrypoint\":\"/usr/local/share/desktop-init.sh\",\"customizations\":{\"vscode\":{\"settings\":{\"github.copilot.chat.codeGeneration.instructions\":[{\"text\":\"This dev container includes a lightweight Fluxbox based desktop that can be accessed using a VNC viewer or the web. GUI-based commands executed from the built-in VS Code terminal will open on the desktop automatically.\"}]}}}}, {\"id\":\"ghcr.io/devcontainers/features/rust:\",\"capAdd\":[\"SYS_PTRACE\"],\"securityOpt\":[\"seccomp=unconfined\"],\"customizations\":{\"vscode\":{\"extensions\":[\"vadimcn.vscode-lldb\",\"rust-lang.rust-analyzer\",\"tamasfe.even-better-toml\"],\"settings\":{\"files.watcherExclude\":{\"**/target/**\":true},\"github.copilot.chat.codeGeneration.instructions\":[{\"text\":\"This dev container includes Rust, common Rust utilities, and needed dependencies pre-installed and available on the `PATH`, along with the Rust language extension for Rust development.\"}]}}}}, {\"id\":\"ghcr.io/devcontainers/features/sshd:1\",\"entrypoint\":\"/usr/local/share/ssh-init.sh\",\"customizations\":{\"vscode\":{\"settings\":{\"github.copilot.chat.codeGeneration.instructions\":[{\"text\":\"This dev container includes an SSH server so that you can use an external terminal, sftp, or SSHFS to interact with it. The first time you've started the container, you will want to set a password for your user. With each connection to the container, you'll want to forward the SSH port to your local machine and use a local terminal or other tool to connect using the password you set.\"}]}}}}, {\"postCreateCommand\":\"./.devcontainer/post-create.sh\",\"customizations\":{\"vscode\":{\"settings\":{\"resmon.show.battery\":false,\"resmon.show.cpufreq\":false},\"extensions\":[\"dbaeumer.vscode-eslint\",\"EditorConfig.EditorConfig\",\"GitHub.vscode-pull-request-github\",\"ms-vscode.vscode-github-issue-notebooks\",\"ms-vscode.vscode-selfhost-test-provider\",\"mutantdino.resourcemonitor\"]}},\"mounts\":[{\"source\":\"vscode-dev\",\"target\":\"/vscode-dev\",\"type\":\"volume\"}],\"containerEnv\":{\"DISPLAY\":\"\"},\"privileged\":true,\"overrideCommand\":false,\"portsAttributes\":{\"5901\":{\"label\":\"VNC TCP port\",\"onAutoForward\":\"silent\"},\"6080\":{\"label\":\"VNC web client (noVNC)\",\"onAutoForward\":\"silent\"}},\"forwardPorts\":[6080,5901],\"hostRequirements\":{\"memory\":\"9gb\"}} ]",
+   "version": "5.2.7"
+  },
+  "ParentId": "",
+  "Descriptor": {
+   "mediaType": "application/vnd.oci.image.index.v1+json",
+   "digest": "sha256:41e6f1a96e65f93bcdb90f38543dd167350b8a7f37ab59add1ca86d9032dfb14",
+   "size": 856
+  },
+  "RepoDigests": [
+   "vsc-vscode-10f18c2f4c2ad558bd997857b01095ae3a0f52b8d8cfb415011e5578d68c9b70-uid@sha256:41e6f1a96e65f93bcdb90f38543dd167350b8a7f37ab59add1ca86d9032dfb14"
+  ],
+  "RepoTags": [
+   "vsc-vscode-10f18c2f4c2ad558bd997857b01095ae3a0f52b8d8cfb415011e5578d68c9b70-uid:latest"
+  ],
+  "SharedSize": -1,
+  "Size": 7505012226,
+  "Names": []
+ },
+ {
+  "Containers": 0,
+  "Created": 1797822864,
+  "Id": "sha256:a053a048d7aa46b996e601aff6fdaead906747aa8aa602b7bccaeb8f8e04652e",
+  "Labels": {
+   "dev.containers.id": "typescript-node",
+   "dev.containers.release": "v0.4.39",
+   "dev.containers.source": "https://github.com/devcontainers/images",
+   "dev.containers.timestamp": "Fri, 20 Nov 2026 16:49:50 GMT",
+   "dev.containers.variant": "24-bookworm",
+   "devcontainer.metadata": "[ {\"id\":\"ghcr.io/devcontainers/features/common-utils:2\"}, {\"id\":\"ghcr.io/devcontainers/features/git:1\",\"customizations\":{\"vscode\":{\"settings\":{\"github.copilot.chat.codeGeneration.instructions\":[{\"text\":\"This dev container includes an up-to-date version of Git, built from source as needed, pre-installed and available on the `PATH`.\"}]}}}}, {\"id\":\"ghcr.io/devcontainers/features/node:2\",\"customizations\":{\"vscode\":{\"extensions\":[\"dbaeumer.vscode-eslint\"],\"settings\":{\"github.copilot.chat.codeGeneration.instructions\":[{\"text\":\"This dev container includes `node`, `npm` and `eslint` pre-installed and available on the `PATH` for Node.js and JavaScript development.\"}]}}}}, {\"customizations\":{\"vscode\":{\"extensions\":[\"dbaeumer.vscode-eslint\"]}},\"remoteUser\":\"node\"}, {\"id\":\"ghcr.io/devcontainers/features/git:1\",\"customizations\":{\"vscode\":{\"settings\":{\"github.copilot.chat.codeGeneration.instructions\":[{\"text\":\"This dev container includes an up-to-date version of Git, built from source as needed, pre-installed and available on the `PATH`.\"}]}}}}, {\"customizations\":{\"vscode\":{\"extensions\":[\"dbaeumer.vscode-eslint\"],\"settings\":{\"github.copilot.chat.codeGeneration.instructions\":[{\"text\":\"This dev container includes the TypeScript compiler (`tsc`) pre-installed and available on the `PATH` for TypeScript development.\"}]}}},\"remoteUser\":\"node\"}, {\"id\":\"ghcr.io/devcontainers/features/desktop-lite:\",\"init\":true,\"entrypoint\":\"/usr/local/share/desktop-init.sh\",\"customizations\":{\"vscode\":{\"settings\":{\"github.copilot.chat.codeGeneration.instructions\":[{\"text\":\"This dev container includes a lightweight Fluxbox based desktop that can be accessed using a VNC viewer or the web. GUI-based commands executed from the built-in VS Code terminal will open on the desktop automatically.\"}]}}}}, {\"id\":\"ghcr.io/devcontainers/features/rust:\",\"capAdd\":[\"SYS_PTRACE\"],\"securityOpt\":[\"seccomp=unconfined\"],\"customizations\":{\"vscode\":{\"extensions\":[\"vadimcn.vscode-lldb\",\"rust-lang.rust-analyzer\",\"tamasfe.even-better-toml\"],\"settings\":{\"files.watcherExclude\":{\"**/target/**\":true},\"github.copilot.chat.codeGeneration.instructions\":[{\"text\":\"This dev container includes Rust, common Rust utilities, and needed dependencies pre-installed and available on the `PATH`, along with the Rust language extension for Rust development.\"}]}}}}, {\"id\":\"ghcr.io/devcontainers/features/sshd:1\",\"entrypoint\":\"/usr/local/share/ssh-init.sh\",\"customizations\":{\"vscode\":{\"settings\":{\"github.copilot.chat.codeGeneration.instructions\":[{\"text\":\"This dev container includes an SSH server so that you can use an external terminal, sftp, or SSHFS to interact with it. The first time you've started the container, you will want to set a password for your user. With each connection to the container, you'll want to forward the SSH port to your local machine and use a local terminal or other tool to connect using the password you set.\"}]}}}}, {\"postCreateCommand\":\"./.devcontainer/post-create.sh\",\"customizations\":{\"vscode\":{\"settings\":{\"resmon.show.battery\":false,\"resmon.show.cpufreq\":false},\"extensions\":[\"dbaeumer.vscode-eslint\",\"EditorConfig.EditorConfig\",\"GitHub.vscode-pull-request-github\",\"ms-vscode.vscode-github-issue-notebooks\",\"ms-vscode.vscode-selfhost-test-provider\",\"mutantdino.resourcemonitor\"]}},\"mounts\":[{\"source\":\"vscode-dev\",\"target\":\"/vscode-dev\",\"type\":\"volume\"}],\"containerEnv\":{\"DISPLAY\":\"\"},\"privileged\":true,\"overrideCommand\":false,\"portsAttributes\":{\"5901\":{\"label\":\"VNC TCP port\",\"onAutoForward\":\"silent\"},\"6080\":{\"label\":\"VNC web client (noVNC)\",\"onAutoForward\":\"silent\"}},\"forwardPorts\":[6080,5901],\"hostRequirements\":{\"memory\":\"9gb\"}} ]",
+   "version": "5.2.7"
+  },
+  "ParentId": "",
+  "Descriptor": {
+   "mediaType": "application/vnd.oci.image.index.v1+json",
+   "digest": "sha256:a053a048d7aa46b996e601aff6fdaead906747aa8aa602b7bccaeb8f8e04652e",
+   "size": 856
+  },
+  "RepoDigests": [
+   "vsc-vscode-10f18c2f4c2ad558bd997857b01095ae3a0f52b8d8cfb415011e5578d68c9b70@sha256:a053a048d7aa46b996e601aff6fdaead906747aa8aa602b7bccaeb8f8e04652e"
+  ],
+  "RepoTags": [
+   "vsc-vscode-10f18c2f4c2ad558bd997857b01095ae3a0f52b8d8cfb415011e5578d68c9b70:latest"
+  ],
+  "SharedSize": -1,
+  "Size": 7505012034,
+  "Names": []
+ },
+ {
+  "Containers": 0,
+  "Created": 1797646599,
+  "Id": "sha256:1d8c9f08f254f0c26dd44956602919754ee47cc82290f6ab57ea8b89ee9490fc",
+  "Labels": {},
+  "ParentId": "",
+  "Descriptor": {
+   "mediaType": "application/vnd.oci.image.index.v1+json",
+   "digest": "sha256:1d8c9f08f254f0c26dd44956602919754ee47cc82290f6ab57ea8b89ee9490fc",
+   "size": 10141
+  },
+  "RepoDigests": [
+   "httpd@sha256:1d8c9f08f254f0c26dd44956602919754ee47cc82290f6ab57ea8b89ee9490fc"
+  ],
+  "RepoTags": [
+   "httpd:2.4"
+  ],
+  "SharedSize": -1,
+  "Size": 177642576,
+  "Names": []
+ }
+]

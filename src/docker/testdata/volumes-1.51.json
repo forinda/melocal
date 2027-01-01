@@ -1,0 +1,44 @@
+{
+ "Volumes": [
+  {
+   "CreatedAt": "2026-08-30T09:28:49+03:00",
+   "Driver": "local",
+   "Labels": {
+    "com.docker.compose.config-hash": "03104b4d358b2300fc03558a17bb079e30e4e52579df5550a602f1ffd86a2098",
+    "com.docker.compose.project": "shop",
+    "com.docker.compose.version": "5.5.0",
+    "com.docker.compose.volume": "mailpit_data"
+   },
+   "Mountpoint": "/var/lib/docker/volumes/shop_mailpit_data/_data",
+   "Name": "shop_mailpit_data",
+   "Options": null,
+   "Scope": "local",
+   "Names": []
+  },
+  {
+   "CreatedAt": "2026-10-06T10:06:21+03:00",
+   "Driver": "local",
+   "Labels": {
+    "com.docker.volume.anonymous": ""
+   },
+   "Mountpoint": "/var/lib/docker/volumes/fdc1e955b07cef06b4df11929c806d3fcb6541e973951bd83187d1574dda3b17/_data",
+   "Name": "fdc1e955b07cef06b4df11929c806d3fcb6541e973951bd83187d1574dda3b17",
+   "Options": null,
+   "Scope": "local",
+   "Names": []
+  },
+  {
+   "CreatedAt": "2026-12-25T04:16:12+03:00",
+   "Driver": "local",
+   "Labels": {
+    "com.docker.volume.anonymous": ""
+   },
+   "Mountpoint": "/var/lib/docker/volumes/1ac7ffed170bd9407d6c42ab77fa61bcf8f2bd383a08e5d846b16a6dc17a3061/_data",
+   "Name": "1ac7ffed170bd9407d6c42ab77fa61bcf8f2bd383a08e5d846b16a6dc17a3061",
+   "Options": null,
+   "Scope": "local",
+   "Names": []
+  }
+ ],
+ "Warnings": null
+}

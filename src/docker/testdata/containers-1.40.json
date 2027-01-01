@@ -1,0 +1,20 @@
+[
+ {
+  "Id": "0c1d2e3f4a5b6c7d8e9f0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f",
+  "Names": ["/old-engine-db"],
+  "Image": "postgres:13",
+  "ImageID": "sha256:aaaa",
+  "Command": "postgres",
+  "Created": 1600000000,
+  "Ports": [{"IP": "0.0.0.0", "PrivatePort": 5432, "PublicPort": 5432, "Type": "tcp"}],
+  "Labels": {
+   "com.docker.compose.project": "legacy",
+   "com.docker.compose.service": "db"
+  },
+  "State": "running",
+  "Status": "Up 2 hours",
+  "HostConfig": {"NetworkMode": "default"},
+  "NetworkSettings": {"Networks": {"bridge": {"NetworkID": "bbbb", "IPAddress": "172.17.0.9"}}},
+  "Mounts": [{"Type": "volume", "Name": "legacy-db", "Source": "/var/lib/docker/volumes/legacy-db/_data", "Destination": "/var/lib/postgresql/data", "Driver": "local", "Mode": "z", "RW": true, "Propagation": ""}]
+ }
+]

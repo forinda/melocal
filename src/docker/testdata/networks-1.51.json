@@ -1,0 +1,104 @@
+[
+ {
+  "Name": "seaweedfs_network",
+  "Id": "6aacb12a861750ce592e99efbac3b1f5f6ead3aa03618873e639245e7270a413",
+  "Created": "2026-12-25T04:00:04.245999427+03:00",
+  "Scope": "local",
+  "Driver": "bridge",
+  "EnableIPv4": true,
+  "EnableIPv6": false,
+  "IPAM": {
+   "Driver": "default",
+   "Options": null,
+   "Config": [
+    {
+     "Subnet": "172.27.0.0/16",
+     "Gateway": "172.27.0.1"
+    }
+   ]
+  },
+  "Internal": false,
+  "Attachable": false,
+  "Ingress": false,
+  "ConfigFrom": {
+   "Network": ""
+  },
+  "ConfigOnly": false,
+  "Options": {},
+  "Labels": {
+   "com.docker.compose.config-hash": "6bc95b928243427d31edd8c66c0588fbe15a9b4a95333cfd8f5e20ba96556481",
+   "com.docker.compose.network": "seaweedfs_network",
+   "com.docker.compose.project": "shop",
+   "com.docker.compose.version": "5.8.1"
+  },
+  "Names": []
+ },
+ {
+  "Name": "shop2_default",
+  "Id": "709c7bc99551559b707dee9cd32dfbb183ab0dfb9e20aa7597af211cbaa1af09",
+  "Created": "2026-10-31T11:43:21.152684935+03:00",
+  "Scope": "local",
+  "Driver": "bridge",
+  "EnableIPv4": true,
+  "EnableIPv6": false,
+  "IPAM": {
+   "Driver": "default",
+   "Options": null,
+   "Config": [
+    {
+     "Subnet": "172.24.0.0/16",
+     "Gateway": "172.24.0.1"
+    }
+   ]
+  },
+  "Internal": false,
+  "Attachable": false,
+  "Ingress": false,
+  "ConfigFrom": {
+   "Network": ""
+  },
+  "ConfigOnly": false,
+  "Options": {},
+  "Labels": {
+   "com.docker.compose.config-hash": "0456690b9371a141d29d616c3f247557fbf7ffdd60990a5a09b5861a31d9cbfb",
+   "com.docker.compose.network": "default",
+   "com.docker.compose.project": "shop2",
+   "com.docker.compose.version": "5.6.1"
+  },
+  "Names": []
+ },
+ {
+  "Name": "shop3_default",
+  "Id": "a7c40be2e462869b28e9915b87775411f197c1ce2577f98e63732a0d5ed5f25b",
+  "Created": "2026-10-22T01:37:08.316024633+03:00",
+  "Scope": "local",
+  "Driver": "bridge",
+  "EnableIPv4": true,
+  "EnableIPv6": false,
+  "IPAM": {
+   "Driver": "default",
+   "Options": null,
+   "Config": [
+    {
+     "Subnet": "172.22.0.0/16",
+     "Gateway": "172.22.0.1"
+    }
+   ]
+  },
+  "Internal": false,
+  "Attachable": false,
+  "Ingress": false,
+  "ConfigFrom": {
+   "Network": ""
+  },
+  "ConfigOnly": false,
+  "Options": {},
+  "Labels": {
+   "com.docker.compose.config-hash": "e41ea051108549cb001579963c223286f8451151aba859700b78bede07909035",
+   "com.docker.compose.network": "default",
+   "com.docker.compose.project": "shop3",
+   "com.docker.compose.version": "5.6.0"
+  },
+  "Names": []
+ }
+]

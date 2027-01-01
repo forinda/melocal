@@ -33,4 +33,6 @@ test {
     std.testing.refAllDecls(@This());
     _ = App;
     _ = @import("docker/Client.zig");
+    _ = @import("docker/model.zig");
+    _ = @import("docker/ports.zig");
 }

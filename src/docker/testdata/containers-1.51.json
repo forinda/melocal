@@ -1,0 +1,287 @@
+[
+ {
+  "Id": "591292e614655322f324af87015badb4e272d4de1431599823ce483e481e04fb",
+  "Names": [
+   "/shop2-minio"
+  ],
+  "Image": "minio/minio:latest",
+  "ImageID": "sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e",
+  "ImageManifestDescriptor": {
+   "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+   "digest": "sha256:a1a8bd4ac40ad7881a245bab97323e18f971e4d4cba2c2007ec1bedd21cbaba2",
+   "size": 2081,
+   "platform": {
+    "architecture": "amd64",
+    "os": "linux"
+   }
+  },
+  "Command": "/usr/bin/docker-entrypoint.sh server /data",
+  "Created": 1798691788,
+  "Ports": [
+   {
+    "IP": "0.0.0.0",
+    "PrivatePort": 9000,
+    "PublicPort": 4610,
+    "Type": "tcp"
+   },
+   {
+    "IP": "::",
+    "PrivatePort": 9000,
+    "PublicPort": 4610,
+    "Type": "tcp"
+   }
+  ],
+  "Labels": {
+   "architecture": "x86_64",
+   "build-date": "2025-08-06T08:12:37",
+   "com.redhat.component": "ubi9-micro-container",
+   "com.redhat.license_terms": "https://www.redhat.com/en/about/red-hat-end-user-license-agreements#UBI",
+   "description": "MinIO object storage is fundamentally different. Designed for performance and the S3 API, it is 100% open-source. MinIO is ideal for large, private cloud environments with stringent security requirements and delivers mission-critical availability across a diverse range of workloads.",
+   "distribution-scope": "public",
+   "io.buildah.version": "1.40.1",
+   "io.k8s.description": "Very small image which doesn't install the package manager.",
+   "io.k8s.display-name": "Red Hat Universal Base Image 9 Micro",
+   "io.openshift.expose-services": "",
+   "maintainer": "MinIO Inc <dev@min.io>",
+   "name": "MinIO",
+   "release": "RELEASE.2025-09-07T16-13-09Z",
+   "summary": "MinIO is a High Performance Object Storage, API compatible with Amazon S3 cloud storage service.",
+   "url": "https://catalog.redhat.com/en/search?searchType=containers",
+   "vcs-ref": "32d8e5209f029a1fb7235308ab32253bface1001",
+   "vcs-type": "git",
+   "vendor": "MinIO Inc <dev@min.io>",
+   "version": "RELEASE.2025-09-07T16-13-09Z"
+  },
+  "State": "running",
+  "Status": "Up 23 hours",
+  "HostConfig": {
+   "NetworkMode": "bridge"
+  },
+  "NetworkSettings": {
+   "Networks": {
+    "bridge": {
+     "IPAMConfig": null,
+     "Links": null,
+     "Aliases": null,
+     "DriverOpts": null,
+     "GwPriority": 0,
+     "NetworkID": "06fe391c198362e92ff329ef729da3b69edbcc50c7331d236c34a3dcd035195b",
+     "EndpointID": "f97fa1915712acfc9eaa038b08944943ef13bf7c4dda544bcbb90575b4f311bf",
+     "Gateway": "172.17.0.1",
+     "IPAddress": "172.17.0.2",
+     "MacAddress": "6e:c1:63:68:ac:75",
+     "IPPrefixLen": 16,
+     "IPv6Gateway": "",
+     "GlobalIPv6Address": "",
+     "GlobalIPv6PrefixLen": 0,
+     "DNSNames": null
+    }
+   }
+  },
+  "Mounts": [
+   {
+    "Type": "volume",
+    "Name": "shop2-minio",
+    "Source": "/var/lib/docker/volumes/shop2-minio/_data",
+    "Destination": "/data",
+    "Driver": "local",
+    "Mode": "z",
+    "RW": true,
+    "Propagation": ""
+   }
+  ]
+ },
+ {
+  "Id": "7d391854ce60495cf58eb71dbb6adf3355dd40752fbc9f269ef7a39eb95df3d3",
+  "Names": [
+   "/seaweedfs"
+  ],
+  "Image": "chrislusf/seaweedfs:4.53",
+  "ImageID": "sha256:ccad23e18639c8b98cee17e7100b95830a06077b56d8e5b006d6dcf8ec5e94a0",
+  "ImageManifestDescriptor": {
+   "mediaType": "application/vnd.oci.image.manifest.v1+json",
+   "digest": "sha256:972ba30c529dfc72a6a12ed427e94d99c7b6a6e59d97bfa52be0a849f43e2cc9",
+   "size": 2386,
+   "platform": {
+    "architecture": "amd64",
+    "os": "linux"
+   }
+  },
+  "Command": "/bin/sh -c ': \"${AWS_ACCESS_KEY_ID:?set BASE_USER in .env}\" \"${AWS_SECRET_ACCESS_KEY:?set BASE_PASSWORD in .env}\"\nexec /entrypoint.sh mini -dir=/data -master.telemetry=false -webdav=false\n'",
+  "Created": 1798160404,
+  "Ports": [
+   {
+    "IP": "",
+    "PrivatePort": 18080,
+    "Type": "tcp"
+   },
+   {
+    "IP": "",
+    "PrivatePort": 18888,
+    "Type": "tcp"
+   },
+   {
+    "IP": "",
+    "PrivatePort": 19333,
+    "Type": "tcp"
+   },
+   {
+    "IP": "",
+    "PrivatePort": 8080,
+    "Type": "tcp"
+   },
+   {
+    "IP": "127.0.0.1",
+    "PrivatePort": 8333,
+    "PublicPort": 4635,
+    "Type": "tcp"
+   },
+   {
+    "IP": "",
+    "PrivatePort": 8888,
+    "Type": "tcp"
+   },
+   {
+    "IP": "127.0.0.1",
+    "PrivatePort": 12535,
+    "PublicPort": 4636,
+    "Type": "tcp"
+   },
+   {
+    "IP": "",
+    "PrivatePort": 7333,
+    "Type": "tcp"
+   },
+   {
+    "IP": "",
+    "PrivatePort": 9333,
+    "Type": "tcp"
+   }
+  ],
+  "Labels": {
+   "author": "Chris Lu",
+   "com.docker.compose.config-hash": "3e4cc1872f5b54bed46b59063181e886d89a8b3ff7aa506f0d1ac26c9ee7eece",
+   "com.docker.compose.container-number": "1",
+   "com.docker.compose.depends_on": "",
+   "com.docker.compose.image": "sha256:972ba30c529dfc72a6a12ed427e94d99c7b6a6e59d97bfa52be0a849f43e2cc9",
+   "com.docker.compose.oneoff": "False",
+   "com.docker.compose.project": "shop",
+   "com.docker.compose.project.config_files": "/home/dev/dev/shop/docker-compose.yml",
+   "com.docker.compose.project.working_dir": "/home/dev/dev/shop",
+   "com.docker.compose.service": "seaweedfs",
+   "com.docker.compose.version": "5.8.1",
+   "org.opencontainers.image.created": "2026-11-08T20:14:36.778Z",
+   "org.opencontainers.image.description": "SeaweedFS is a distributed storage system for blobs, objects, files, and data lake, to store and serve billions of files fast!",
+   "org.opencontainers.image.licenses": "Apache-2.0",
+   "org.opencontainers.image.revision": "4ab66fb76da83700739f5839e62fcaf15fb7d02a",
+   "org.opencontainers.image.source": "https://github.com/seaweedfs/seaweedfs",
+   "org.opencontainers.image.title": "seaweedfs",
+   "org.opencontainers.image.url": "https://github.com/seaweedfs/seaweedfs",
+   "org.opencontainers.image.vendor": "Chris Lu",
+   "org.opencontainers.image.version": "4.53"
+  },
+  "State": "exited",
+  "Status": "Exited (255) 5 days ago",
+  "HostConfig": {
+   "NetworkMode": "seaweedfs_network"
+  },
+  "NetworkSettings": {
+   "Networks": {
+    "seaweedfs_network": {
+     "IPAMConfig": null,
+     "Links": null,
+     "Aliases": null,
+     "DriverOpts": null,
+     "GwPriority": 0,
+     "NetworkID": "6aacb12a861750ce592e99efbac3b1f5f6ead3aa03618873e639245e7270a413",
+     "EndpointID": "a62621dab732c80fc6ceb0aa1ad83eb5604bbc96d708e3468425c0fba2790338",
+     "Gateway": "172.27.0.1",
+     "IPAddress": "172.27.0.2",
+     "MacAddress": "62:fc:b6:0a:4f:65",
+     "IPPrefixLen": 16,
+     "IPv6Gateway": "",
+     "GlobalIPv6Address": "",
+     "GlobalIPv6PrefixLen": 0,
+     "DNSNames": null
+    }
+   }
+  },
+  "Mounts": [
+   {
+    "Type": "volume",
+    "Name": "shop_seaweedfs_data",
+    "Source": "/var/lib/docker/volumes/shop_seaweedfs_data/_data",
+    "Destination": "/data",
+    "Driver": "local",
+    "Mode": "rw",
+    "RW": true,
+    "Propagation": ""
+   }
+  ]
+ },
+ {
+  "Id": "2d3e6d25c784fba68e132e747132fe72fe8110b338f11943843036f9a5d22d14",
+  "Names": [
+   "/otel-collector"
+  ],
+  "Image": "otel/opentelemetry-collector-contrib:0.118.0",
+  "ImageID": "sha256:3f6274fe609da4f9964fbc2ef36b83d08d47964fbb11629251393590d3924072",
+  "ImageManifestDescriptor": {
+   "mediaType": "application/vnd.docker.distribution.manifest.v2+json",
+   "digest": "sha256:83ff24727f615c39056d954dd3a5d4ef227a5a9fe2c234a4489199e4351f0ab5",
+   "size": 946,
+   "platform": {
+    "architecture": "amd64",
+    "os": "linux"
+   }
+  },
+  "Command": "/otelcol-contrib --config /etc/otelcol-contrib/config.yaml",
+  "Created": 1794939997,
+  "Ports": [],
+  "Labels": {
+   "com.docker.compose.config-hash": "7826161cddf4903af408d9b63ee4541ccf5946c7785cc5b2679e9f83165d20b0",
+   "com.docker.compose.container-number": "1",
+   "com.docker.compose.depends_on": "jaeger:service_healthy:false",
+   "com.docker.compose.image": "sha256:83ff24727f615c39056d954dd3a5d4ef227a5a9fe2c234a4489199e4351f0ab5",
+   "com.docker.compose.oneoff": "False",
+   "com.docker.compose.project": "shop",
+   "com.docker.compose.project.config_files": "/home/dev/dev/shop/docker-compose.yml",
+   "com.docker.compose.project.working_dir": "/home/dev/dev/shop",
+   "com.docker.compose.service": "otel-collector",
+   "com.docker.compose.version": "5.7.1",
+   "org.opencontainers.image.created": "2025-01-21T22:28:26Z",
+   "org.opencontainers.image.licenses": "Apache-2.0",
+   "org.opencontainers.image.name": "opentelemetry-collector-releases",
+   "org.opencontainers.image.revision": "b608e7b79398078a05d142b1cc885a90e3f848c5",
+   "org.opencontainers.image.source": "https://github.com/open-telemetry/opentelemetry-collector-releases",
+   "org.opencontainers.image.version": "0.118.0"
+  },
+  "State": "exited",
+  "Status": "Exited (0) 6 weeks ago",
+  "HostConfig": {
+   "NetworkMode": "shared_network"
+  },
+  "NetworkSettings": {
+   "Networks": {
+    "shared_network": {
+     "IPAMConfig": null,
+     "Links": null,
+     "Aliases": null,
+     "DriverOpts": null,
+     "GwPriority": 0,
+     "NetworkID": "4a344188002348ea7857f882fea27524dab164c13445b5565a25f0ddb5b43cbf",
+     "EndpointID": "",
+     "Gateway": "",
+     "IPAddress": "",
+     "MacAddress": "",
+     "IPPrefixLen": 0,
+     "IPv6Gateway": "",
+     "GlobalIPv6Address": "",
+     "GlobalIPv6PrefixLen": 0,
+     "DNSNames": null
+    }
+   }
+  },
+  "Mounts": []
+ }
+]
