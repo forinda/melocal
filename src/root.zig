@@ -36,4 +36,5 @@ pub const view = struct {
     pub const App = @import("view/App.zig");
     pub const commands = @import("view/commands.zig");
     pub const links = @import("view/parts/links.zig");
+    pub const canvas = @import("view/parts/canvas.zig");
 };

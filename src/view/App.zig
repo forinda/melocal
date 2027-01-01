@@ -18,6 +18,7 @@ const Graph = @import("../graph/Graph.zig");
 const graph_docker = @import("../graph/docker.zig");
 const infer = @import("../graph/infer.zig");
 const links = @import("parts/links.zig");
+const canvas_part = @import("parts/canvas.zig");
 
 const App = @This();
 
@@ -135,6 +136,13 @@ counts: Counts = .{},
 /// one and after a failed connect, which is the difference between "no
 /// map yet" and "a map with nothing in it".
 graph: ?Graph = null,
+/// Where the map's nodes are, and what is where (#21).
+///
+/// Built with the snapshot rather than every frame: panning over a still
+/// map must not lay it out again.
+placement: ?canvas_part.Placement = null,
+/// Where the map is being looked at from.
+view: canvas_part.View = .{},
 /// Which link the panel is showing, as an index into `graph.edges`.
 /// `zui.widgets.list` writes this itself when a row is clicked or the
 /// keys move, so there is no message for it. Reset by every relist,
@@ -257,6 +265,7 @@ pub fn deinit(app: *App) void {
     app.palette_query.deinit(app.gpa);
     if (app.stream) |*stream| stream.close();
     if (app.graph) |*g| g.deinit();
+    if (app.placement) |*p| p.deinit(app.gpa);
     if (app.engine.len != 0 or app.engine.up) app.docker.deinit();
     app.* = undefined;
 }
@@ -360,8 +369,20 @@ pub fn relist(app: *App) void {
     app.snapshots += 1;
     next.seq = app.snapshots;
 
+    // Laid out before the swap, so a failure here leaves the old
+    // snapshot and its placement alone rather than half-replacing them.
+    const next_placement = canvas_part.place(app.gpa, &next) catch {
+        next.deinit();
+        return;
+    };
+
     if (app.graph) |*old| old.deinit();
+    if (app.placement) |*old| old.deinit(app.gpa);
     app.graph = next;
+    app.placement = next_placement;
+    // A new set of nodes means the old indices mean nothing.
+    app.view.selected = null;
+    app.view.hover = null;
     // The selection was an index into the graph just dropped.
     app.selected_link = 0;
     app.events_since = 0;
@@ -493,7 +514,7 @@ fn screen(app: *const App, ui: *Ui) void {
 /// there is something true on screen rather than a placeholder.
 fn canvas(app: *const App, ui: *Ui) Ui.Of(.column) {
     const c = app.counts;
-    const area = ui.column().set(.padding, .all(.xl)).set(.gap, .md);
+    const area = ui.column().set(.height, .grow).set(.padding, .all(.xl)).set(.gap, .md);
     const title = ui.label("melocal").set(.role, .title);
     const engine = ui.label(app.engine.text());
 
@@ -516,7 +537,26 @@ fn canvas(app: *const App, ui: *Ui) Ui.Of(.column) {
         ui.label(ui.fmt("{d} containers, {d} running · {d} images · {d} volumes · {d} networks", .{
             c.containers, c.running, c.images, c.volumes, c.networks,
         })),
+        // The map itself. `custom` hands a rect and the frame over, which
+        // is how anything that is not a widget gets drawn, and it is
+        // where the canvas takes its own input.
+        // Both ways: a custom node has no contents to size itself from,
+        // so without these it is handed a rect of no width and draws
+        // nothing at all, which looks exactly like a broken renderer.
+        ui.custom(app.mutable(), canvas_part.draw)
+            .set(.height, .grow)
+            .set(.width, .grow),
     });
+}
+
+/// The app, mutably, for `ui.custom`.
+///
+/// A screen function is handed `*const App` because describing a screen
+/// must not change it. `custom` draws during the frame instead, and its
+/// canvas has input to record, so it needs the other kind of pointer.
+/// Narrow and ugly on purpose: this is the one place that does it.
+fn mutable(app: *const App) *App {
+    return @constCast(app);
 }
 
 /// Where a selected thing's detail will go [E5].
