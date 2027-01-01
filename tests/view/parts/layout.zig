@@ -1024,3 +1024,46 @@ test "a dragged node is still what the pointer finds there" {
     try testing.expectEqual(@as(?usize, 0), p.hit(box.x + box.w / 2, box.y + box.h / 2));
     try testing.expectEqual(@as(?usize, null), p.hit(box.x - 200, box.y));
 }
+
+test "a filtered map is laid out over only what it shows" {
+    const gpa = testing.allocator;
+    var g: Graph = .init(gpa);
+    defer g.deinit();
+    for (0..12) |i| {
+        var id: [16]u8 = undefined;
+        var key: [32]u8 = undefined;
+        const n = try std.fmt.bufPrint(&id, "c{d}", .{i});
+        const k = try std.fmt.bufPrint(&key, "container/c{d}", .{i});
+        try add(&g, k, "container", "shop", n);
+    }
+
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var all = try subject.place(gpa, &g, &memory);
+    defer all.deinit(gpa);
+
+    // Two of the twelve. Laid out from the whole machine's memory
+    // they would keep the places they had in a crowd, which is what
+    // made a focused map a pair of smudges far apart.
+    const Only = struct {
+        fn two(_: *const anyopaque, i: usize) bool {
+            return i == 0 or i == 11;
+        }
+    };
+    var packed_memory: subject.Memory = .init(gpa);
+    defer packed_memory.deinit();
+    var few = try subject.placeShown(gpa, &g, &packed_memory, .none, .project, .{
+        .holds = Only.two,
+        .ctx = &g,
+    });
+    defer few.deinit(gpa);
+
+    try testing.expectEqual(@as(usize, 12), all.boxes.items.len);
+    try testing.expectEqual(@as(usize, 2), few.boxes.items.len);
+    // And they are beside each other, not eleven rows apart.
+    try testing.expect(few.bounds.h < all.bounds.h);
+    // Less than half the height of the crowd they came out of: the
+    // exact number is the group padding's business, the point is
+    // that two nodes take the room of two nodes.
+    try testing.expect(few.bounds.h < all.bounds.h / 2);
+}

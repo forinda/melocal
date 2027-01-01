@@ -398,7 +398,39 @@ pub fn place(gpa: std.mem.Allocator, g: *const Graph, memory: *Memory) !Placemen
 
 /// As `place`, with some groups folded into one node each, grouped by
 /// whatever `by` says.
+/// Which nodes to place at all.
+///
+/// A layout of the whole machine with most of it hidden is a layout
+/// full of holes: the few nodes left sit where they sat in a crowd,
+/// which is far apart, so framing them zooms out until each is a
+/// smudge. Told what is shown, the layout packs only those and they
+/// arrive next to each other, which is the whole point of having
+/// asked for them.
+pub const Shown = struct {
+    /// Answers for a node's index in the graph. Null places all.
+    holds: ?*const fn (*const anyopaque, usize) bool = null,
+    ctx: *const anyopaque = undefined,
+
+    pub fn has(s: Shown, i: usize) bool {
+        const f = s.holds orelse return true;
+        return f(s.ctx, i);
+    }
+
+    pub const all: Shown = .{};
+};
+
 pub fn placeSome(gpa: std.mem.Allocator, g: *const Graph, memory: *Memory, collapsed: Collapsed, by: By) !Placement {
+    return placeShown(gpa, g, memory, collapsed, by, .all);
+}
+
+pub fn placeShown(
+    gpa: std.mem.Allocator,
+    g: *const Graph,
+    memory: *Memory,
+    collapsed: Collapsed,
+    by: By,
+    shown: Shown,
+) !Placement {
     var p: Placement = .{ .seq = g.seq };
     errdefer p.deinit(gpa);
 
@@ -410,6 +442,7 @@ pub fn placeSome(gpa: std.mem.Allocator, g: *const Graph, memory: *Memory, colla
     var pending: std.ArrayList(Pending) = .empty;
     for (g.nodes.items, 0..) |node, i| {
         if (node.id.len == 0) continue;
+        if (!shown.has(i)) continue;
         try pending.append(arena, .{
             .node = i,
             .key = node.layout_key,

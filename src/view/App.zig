@@ -161,6 +161,9 @@ placement: ?canvas_part.Placement = null,
 /// Outlives every snapshot, which is what stops one new container
 /// shuffling the rest of the map along.
 layout_memory: ?canvas_part.Memory = null,
+/// The same, for a filtered map, which is packed and so cannot share
+/// the whole machine's slots.
+focus_memory: ?canvas_part.Memory = null,
 /// Where the map is being looked at from.
 view: canvas_part.View = .{},
 /// What is being searched for, and what matches it (#28).
@@ -406,6 +409,7 @@ pub fn deinit(app: *App) void {
     if (app.graph) |*g| g.deinit();
     if (app.placement) |*p| p.deinit(app.gpa);
     if (app.layout_memory) |*m| m.deinit();
+    if (app.focus_memory) |*m| m.deinit();
     app.table_rows.deinit(app.gpa);
     var folded = app.collapsed.keyIterator();
     while (folded.next()) |name| app.gpa.free(name.*);
@@ -1279,12 +1283,33 @@ pub fn toggleGroup(app: *App, name: []const u8) void {
 pub fn relayout(app: *App) void {
     const g = app.snapshot() orelse return;
     if (app.layout_memory == null) app.layout_memory = .init(app.gpa);
-    const next = canvas_part.placeSome(
+
+    // A filtered map is laid out from its own memory, over only the
+    // nodes it shows.
+    //
+    // Laid out from the whole machine's memory, the few nodes left
+    // keep the places they had in a crowd, which is far apart, so
+    // framing them zooms out until each is a smudge with a long line
+    // to the next one. Packed, they arrive beside each other, which
+    // is what asking for them meant.
+    //
+    // Its own memory, thrown away each time, because the remembered
+    // slots are the whole machine's and writing a packed layout into
+    // them would move everything the next time the filter came off.
+    const filtering = app.filter_mask.filtering and app.filter_mask.shown > 0;
+    if (filtering) {
+        if (app.focus_memory) |*m| m.clear() else app.focus_memory = .init(app.gpa);
+        app.carryMovesOver();
+    }
+
+    const memory = if (filtering) &app.focus_memory.? else &app.layout_memory.?;
+    const next = canvas_part.placeShown(
         app.gpa,
         g,
-        &app.layout_memory.?,
+        memory,
         .{ .names = &app.collapsed },
         app.group_by,
+        if (filtering) .{ .holds = maskHolds, .ctx = app } else .all,
     ) catch return;
     if (app.placement) |*old| old.deinit(app.gpa);
     app.placement = next;
@@ -1386,6 +1411,10 @@ fn refreshFilter(app: *App) void {
     app.filter_choices.deinit(app.gpa);
     app.filter_mask = next;
     app.focused = focus;
+    // The mask decides what is laid out now, so a new mask is a new
+    // layout. Here rather than in the canvas, because laying the map
+    // out again frees what a frame would be drawing from.
+    app.keepSelectionThrough(relayoutOnly);
 }
 
 /// What the map is focused on, if anything.
@@ -1853,4 +1882,22 @@ fn foldAll(app: *App) void {
     const g = app.snapshot() orelse return;
     app.foldEveryProject(g);
     app.keepSelectionThrough(relayoutOnly);
+}
+
+/// Answers the layout's question about one node, for a filtered map.
+fn maskHolds(ctx: *const anyopaque, i: usize) bool {
+    const app: *const App = @ptrCast(@alignCast(ctx));
+    return app.filter_mask.holds(i);
+}
+
+/// Copies what has been dragged into the focused map's own memory.
+///
+/// A node somebody moved stays moved whether or not a filter is on:
+/// the two memories hold different slots on purpose, but where
+/// somebody put something is not a slot.
+fn carryMovesOver(app: *App) void {
+    const from = if (app.layout_memory) |*m| m else return;
+    const into = if (app.focus_memory) |*m| m else return;
+    var it = from.moved.iterator();
+    while (it.next()) |e| _ = into.nudge(e.key_ptr.*, e.value_ptr.*) catch {};
 }
