@@ -1,0 +1,33 @@
+// SPDX-License-Identifier: MIT
+
+//! melocal: everything running on this machine, Docker and Kubernetes
+//! together, as one live map you can act on.
+//!
+//! This file is the entry point and nothing else. The screen lives in
+//! `view/App.zig`; the layout the rest grows into is in
+//! `docs/architecture.md`.
+//!
+//! `zig build run` (Linux, Wayland).
+
+const std = @import("std");
+const zui = @import("zui");
+const App = @import("view/App.zig");
+
+/// zui logs every Wayland message at `debug`; keep the terminal quiet.
+pub const std_options: std.Options = .{ .log_level = .info };
+
+pub fn main(init: std.process.Init) !void {
+    var ui = zui.Ui.init(init.gpa);
+    defer ui.deinit();
+
+    var window = try zui.Window.openFromEnv(init.gpa, init.environ_map, "melocal", null);
+    defer window.close();
+
+    var app: App = .{};
+    try ui.run(init.io, &window, &app, App.build);
+}
+
+test {
+    std.testing.refAllDecls(@This());
+    _ = App;
+}

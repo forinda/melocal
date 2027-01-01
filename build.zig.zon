@@ -1,0 +1,13 @@
+.{
+    .name = .melocal,
+    .version = "0.0.1",
+    .dependencies = .{
+        .z_ui = .{
+            .url = "git+https://github.com/forinda/z-ui?ref=v0.20.0#4e0079b4c326d91297c96d311093727f61708c31",
+            .hash = "z_ui-0.20.0-Jcy4ky4gRwZWO24_ML7GdrT3taseHqZXSEfJgvTAmnGV",
+        },
+    },
+    .minimum_zig_version = "0.17.0",
+    .paths = .{""},
+    .fingerprint = 0x62c013475d0e6436,
+}

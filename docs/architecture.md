@@ -1,0 +1,84 @@
+# Architecture
+
+melocal is **one Zig binary** built on [zui](https://github.com/forinda/z-ui). There is no separate
+service, no browser and no HTTP API of its own.
+
+The [spec](spec.md) says otherwise: it was written before zui was chosen and assumes a Go core, a React
+and TypeScript interface, React Flow with an ELK layout, SQLite and a Wails wrapper, with the two halves
+talking over loopback HTTP with a per-launch token. Its Architecture and Technology sections are
+superseded by this file. Everything it says about the map, where links come from, and the safety rules
+still holds.
+
+## What one process changes
+
+| Spec | Here | Why it matters |
+| --- | --- | --- |
+| Go core + React UI over loopback HTTP, per-launch token, Host and Origin checks | One Zig process | The app's own API disappears, and with it the attack surface the spec's security section is mostly about. Nothing listens on a port, so no page in a browser can reach it. The Docker socket is still root-equivalent, but it is never exposed. |
+| React Flow with ELK layout | Our own canvas, layout and nodes on zui | The largest piece of new work. No component to fall back on. |
+| Docker's official Go SDK | Our own client over the unix socket | HTTP/1.1 and JSON. Manageable. |
+| Kubernetes `client-go` | Our own client, authentication included | The real risk: `std.crypto.tls` has no client-certificate auth. |
+| SQLite | Files under the XDG paths | No libc in a zui binary, and none of this data needs a query planner. |
+| Wails wrapper, browser first | A native binary from the first commit | Nothing to package around. |
+| Windows with WSL2 first | Linux and Wayland only | zui has no Win32 or Cocoa backend yet. |
+
+## Folders
+
+Laid out by subsystem, as [swala](https://github.com/forinda/swala) is. A folder appears when there is
+code to put in it, not before; the epic in brackets is the work that fills it.
+
+```
+src/
+  main.zig        the entry point, and nothing else
+  view/           the window: the map, the side panel, the table  [E4 E5 E6]
+    App.zig       app state, messages and the screen
+  docker/         the Engine API client over the unix socket      [E2]
+  kube/           kubeconfig, authentication, discovery, watches  [E8]
+  graph/          nodes, links, and keeping them live             [E3]
+  actions/        the planner, the diff and the safety rules      [E7]
+  store/          settings, saved views, the activity log         [E1]
+  commands/       the command palette's registry                  [E1]
+docs/
+  spec.md         the original product spec, pre-zui
+  architecture.md this file
+```
+
+Two rules about that tree:
+
+- **Only `main.zig` and `view/` exist today.** The rest are named so that code lands in an obvious place,
+  not so that empty files exist. `zig build test` runs every test in what is there.
+- **`view/` never talks to an engine.** It reads the graph and sends messages; `docker/` and `kube/` are
+  reached through `actions/`, so there is one place where the safety rules are enforced and one place
+  that knows the equivalent command. This is the one piece of the spec's two-process design worth keeping
+  now that the process boundary is gone, because the boundary was what used to enforce it.
+
+## How the map stays live
+
+The engines are the only source of truth. Live state is never written to disk, so the app cannot draw a
+container that no longer exists.
+
+1. On connect, list everything and produce a numbered snapshot.
+2. Then follow Docker events and Kubernetes watches, emitting only what changed, each with the next number.
+3. A gap in the numbers triggers a fresh snapshot.
+4. A Kubernetes watch returning `410 Gone` clears the cache, lists again and resumes.
+5. A dropped Docker event stream relists, because events were missed while it was gone.
+
+With no process boundary, steps 1 to 3 are an internal sequence rather than a wire protocol. The numbering
+stays anyway: it is what makes a missed update detectable instead of invisible.
+
+## How an action runs
+
+1. Ask the planner for a plan: the equivalent command, the diff, the affected resources, the safety level.
+2. For Kubernetes, the diff comes from a server-side dry run, so the cluster does its own validation.
+3. The user confirms; the plan's ID goes back.
+4. If the resource changed in the meantime, the plan is rejected and a new one built.
+5. It runs, streams progress, and the result is appended to the activity log.
+
+Step 4 is not optional. Without it a confirmation left open for thirty seconds applies to a resource that
+is already gone.
+
+## Platform
+
+Linux and Wayland. zui speaks the Wayland wire protocol over its own socket and its Win32 and Cocoa
+backends are still to come, so this is not a preference. The Docker client's transport sits behind a small
+interface, with the unix socket as its only implementation, so `DOCKER_HOST` over TCP or SSH is an
+addition rather than a rewrite.
