@@ -1004,3 +1004,275 @@ test "a view somebody chose is not taken back off them" {
     try ui.run(testing.io, &w, &app, build);
     try testing.expect(!app.show_table);
 }
+
+// ---------------------------------------------------------------------
+// Overflow: nothing drawn outside the part of the window it belongs to.
+
+/// Everything in the window that is drawn past `edge` while starting
+/// left of it.
+///
+/// The status bar spans the whole window on purpose and is the one
+/// thing allowed across.
+fn crossing(gpa: std.mem.Allocator, nodes: []const zui.semantics.Node, edge: f32) ![]zui.semantics.Node {
+    var out: std.ArrayList(zui.semantics.Node) = .empty;
+    errdefer out.deinit(gpa);
+    for (nodes) |n| {
+        if (n.role == .status or n.role == .window) continue;
+        if (n.bounds.w == 0) continue;
+        if (n.bounds.x < edge - 1 and n.bounds.x + n.bounds.w > edge + 1) try out.append(gpa, n);
+    }
+    return out.toOwnedSlice(gpa);
+}
+
+test "nothing on the left is drawn over the panel on the right" {
+    const gpa = testing.allocator;
+
+    // A window this app is actually opened at, one small enough to be
+    // awkward, and the small one again at twice the scale. One row
+    // too wide for its column pushes the column itself wider than the
+    // split it sits in, and then everything inside it, the map
+    // included, lands on top of the panel beside it. That happened,
+    // and no test I had would have caught it: zui's audit checks
+    // contrast and target sizes, not whether a thing is where it
+    // should be.
+    const sizes = [_]struct { w: i32, h: i32, scale: f32 }{
+        .{ .w = 1200, .h = 900, .scale = 1 },
+        .{ .w = 900, .h = 700, .scale = 1 },
+        .{ .w = 800, .h = 600, .scale = 1 },
+        .{ .w = 800, .h = 600, .scale = 2 },
+    };
+
+    for (sizes) |size| {
+        var ui = zui.Ui.init(gpa);
+        defer ui.deinit();
+        var w: zui.headless.Window = try .open(gpa, size.w, size.h, size.scale);
+        defer w.close();
+
+        var env: std.process.Environ.Map = .init(gpa);
+        defer env.deinit();
+        var app = try withMachine(gpa, &env, 30);
+        defer app.deinit();
+
+        try ui.run(testing.io, &w, &app, build);
+
+        // The divider between the map and the links panel.
+        const split = zui.testing.Finder.of(&ui).one(.{ .role = .separator }) catch continue;
+        const every = try zui.testing.Finder.of(&ui).all(gpa, .{});
+        defer gpa.free(every);
+        const over = try crossing(gpa, every, split.bounds.x);
+        defer gpa.free(over);
+
+        if (over.len != 0) {
+            std.debug.print("at {d}x{d} scale {d}, the split is at x={d:.0}:\n", .{
+                size.w, size.h, size.scale, split.bounds.x,
+            });
+            for (over) |n| {
+                std.debug.print("  {s} \"{s}\" runs from {d:.0} to {d:.0}\n", .{
+                    @tagName(n.role), n.label, n.bounds.x, n.bounds.x + n.bounds.w,
+                });
+            }
+            return error.DrawnOutsideItsColumn;
+        }
+    }
+}
+
+test "nothing is drawn outside the window" {
+    const gpa = testing.allocator;
+    const sizes = [_]struct { w: i32, h: i32, scale: f32 }{
+        .{ .w = 1200, .h = 900, .scale = 1 },
+        .{ .w = 800, .h = 600, .scale = 1 },
+        .{ .w = 800, .h = 600, .scale = 1.5 },
+    };
+
+    for (sizes) |size| {
+        var ui = zui.Ui.init(gpa);
+        defer ui.deinit();
+        var w: zui.headless.Window = try .open(gpa, size.w, size.h, size.scale);
+        defer w.close();
+
+        var env: std.process.Environ.Map = .init(gpa);
+        defer env.deinit();
+        var app = try withMachine(gpa, &env, 30);
+        defer app.deinit();
+
+        try ui.run(testing.io, &w, &app, build);
+
+        const every = try zui.testing.Finder.of(&ui).all(gpa, .{});
+        defer gpa.free(every);
+        const right: f32 = @floatFromInt(size.w);
+        for (every) |n| {
+            if (n.bounds.w == 0) continue;
+            // A pixel of slack: rounding at fractional scales puts an
+            // edge a hair past the window and that is not a bug.
+            if (n.bounds.x + n.bounds.w > right + 1) {
+                std.debug.print("at {d}x{d} scale {d}: {s} \"{s}\" ends at {d:.0}, past {d:.0}\n", .{
+                    size.w,                  size.h, size.scale, @tagName(n.role), n.label,
+                    n.bounds.x + n.bounds.w, right,
+                });
+                return error.DrawnOutsideTheWindow;
+            }
+        }
+    }
+}
+
+test "the table's columns fit the space the table is given" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var w: zui.headless.Window = try .open(gpa, 800, 600, 1);
+    defer w.close();
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var app = try withMachine(gpa, &env, 30);
+    defer app.deinit();
+    app.show_table = true;
+    app.view_chosen = true;
+
+    try ui.run(testing.io, &w, &app, build);
+
+    // The last two columns sat off the right edge once, where
+    // somebody would have had to scroll sideways to find out what was
+    // wrong with anything.
+    const grid = try zui.testing.Finder.of(&ui).one(.{ .label = "Everything on this machine" });
+    const heads = try zui.testing.Finder.of(&ui).all(gpa, .{ .role = .columnheader });
+    defer gpa.free(heads);
+    const right = grid.bounds.x + grid.bounds.w;
+    for (heads) |h| {
+        if (h.bounds.x + h.bounds.w > right + 1) {
+            std.debug.print("column \"{s}\" ends at {d:.0}, past the table's {d:.0}\n", .{
+                h.label, h.bounds.x + h.bounds.w, right,
+            });
+            return error.ColumnOffTheEdge;
+        }
+    }
+}
+
+test "dragging the split does not make either side overflow the other" {
+    const gpa = testing.allocator;
+
+    // Dragging the divider is the other way the two sides get narrow,
+    // and the window-size test does not cover it: a window can be
+    // wide while the column inside it is not.
+    const places = [_]f32{ 0.9, 0.72, 0.5, 0.35, 0.2, 0.1 };
+    for (places) |at| {
+        var ui = zui.Ui.init(gpa);
+        defer ui.deinit();
+        var w: zui.headless.Window = try .open(gpa, 1000, 700, 1);
+        defer w.close();
+
+        var env: std.process.Environ.Map = .init(gpa);
+        defer env.deinit();
+        var app = try withMachine(gpa, &env, 30);
+        defer app.deinit();
+        app.split_at = at;
+
+        try ui.run(testing.io, &w, &app, build);
+
+        const split = zui.testing.Finder.of(&ui).one(.{ .role = .separator }) catch continue;
+        const every = try zui.testing.Finder.of(&ui).all(gpa, .{});
+        defer gpa.free(every);
+        const over = try crossing(gpa, every, split.bounds.x);
+        defer gpa.free(over);
+
+        if (over.len != 0) {
+            std.debug.print("with the split at {d}, it sits at x={d:.0}:\n", .{ at, split.bounds.x });
+            for (over) |n| {
+                std.debug.print("  {s} \"{s}\" runs from {d:.0} to {d:.0}\n", .{
+                    @tagName(n.role), n.label, n.bounds.x, n.bounds.x + n.bounds.w,
+                });
+            }
+            return error.DrawnOutsideItsColumn;
+        }
+    }
+}
+
+/// Links each container to the next, so the links panel is as full as
+/// it is on a real machine.
+fn fillWithLinks(g: *melocal.graph.Graph, count: usize) !void {
+    var i: usize = 1;
+    while (i < count) : (i += 1) {
+        var from: [32]u8 = undefined;
+        var to: [32]u8 = undefined;
+        g.link(.{
+            .from = try std.fmt.bufPrint(&from, "container:{d}", .{i - 1}),
+            .to = try std.fmt.bufPrint(&to, "container:{d}", .{i}),
+            .kind = .calls,
+            .confidence = .declared,
+            .evidence = "made up for the test",
+        }) catch {};
+    }
+}
+
+/// Whether two rectangles share any area.
+fn overlaps(a: zui.DrawList.Rect, b: zui.DrawList.Rect) bool {
+    return a.x < b.x + b.w - 1 and b.x < a.x + a.w - 1 and
+        a.y < b.y + b.h - 1 and b.y < a.y + a.h - 1;
+}
+
+test "no two pieces of text are drawn on top of each other" {
+    const gpa = testing.allocator;
+
+    // The horizontal checks above miss a panel whose parts run into
+    // each other vertically, which is how "Why this link" ended up
+    // printed over the last rows of the list beside it. Text on text
+    // is unreadable whichever direction it came from.
+    const sizes = [_]struct { w: i32, h: i32, split: f32 }{
+        .{ .w = 1200, .h = 900, .split = 0.72 },
+        .{ .w = 800, .h = 600, .split = 0.72 },
+        .{ .w = 800, .h = 600, .split = 0.3 },
+        .{ .w = 1000, .h = 500, .split = 0.5 },
+    };
+
+    for (sizes) |size| {
+        var ui = zui.Ui.init(gpa);
+        defer ui.deinit();
+        var w: zui.headless.Window = try .open(gpa, size.w, size.h, 1);
+        defer w.close();
+
+        var env: std.process.Environ.Map = .init(gpa);
+        defer env.deinit();
+        var app = try withMachine(gpa, &env, 400);
+        defer app.deinit();
+        app.split_at = size.split;
+        // The links panel has to be full, or its list is short enough
+        // that everything fits and nothing is learnt. An empty panel
+        // is exactly why the first version of this test passed while
+        // the real window was printing one part over another.
+        try fillWithLinks(&app.graph.?, 400);
+        // And a link selected, because "Why this link" is only drawn
+        // for a selected one and that block is what ran into the list.
+        app.selected_link = 3;
+        app.panel_open = true;
+
+        try ui.run(testing.io, &w, &app, build);
+
+        const every = try zui.testing.Finder.of(&ui).all(gpa, .{});
+        defer gpa.free(every);
+
+        var text: std.ArrayList(zui.semantics.Node) = .empty;
+        defer text.deinit(gpa);
+        for (every) |n| {
+            switch (n.role) {
+                .label, .heading => {},
+                else => continue,
+            }
+            if (n.label.len == 0 or n.bounds.w == 0 or n.bounds.h == 0) continue;
+            try text.append(gpa, n);
+        }
+
+        for (text.items, 0..) |a, i| {
+            for (text.items[i + 1 ..]) |b| {
+                if (!overlaps(a.bounds, b.bounds)) continue;
+                std.debug.print("at {d}x{d} split {d}: \"{s}\" and \"{s}\" overlap\n", .{
+                    size.w, size.h, size.split, a.label, b.label,
+                });
+                std.debug.print("  {d:.0},{d:.0} {d:.0}x{d:.0} against {d:.0},{d:.0} {d:.0}x{d:.0}\n", .{
+                    a.bounds.x, a.bounds.y, a.bounds.w, a.bounds.h,
+                    b.bounds.x, b.bounds.y, b.bounds.w, b.bounds.h,
+                });
+                return error.TextOnTopOfText;
+            }
+        }
+    }
+}

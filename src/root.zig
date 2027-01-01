@@ -41,4 +41,5 @@ pub const view = struct {
     pub const status = @import("view/parts/status.zig");
     pub const table = @import("view/parts/table.zig");
     pub const filter = @import("view/parts/filter.zig");
+    pub const trace = @import("view/parts/trace.zig");
 };

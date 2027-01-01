@@ -141,9 +141,12 @@ pub const Mask = struct {
     /// How many live nodes match, and how many there are.
     shown: usize = 0,
     total: usize = 0,
-    /// False when the query is empty: then everything matches and the
-    /// views draw normally.
+    /// False when nothing narrows the view: then everything matches
+    /// and both views draw normally.
     filtering: bool = false,
+    /// Whether the "problems only" view is on, which narrows further
+    /// than the text does.
+    problems_only: bool = false,
 
     pub fn deinit(m: *Mask, gpa: std.mem.Allocator) void {
         m.bits.deinit(gpa);
@@ -158,8 +161,10 @@ pub const Mask = struct {
         return m.bits.isSet(i);
     }
 
-    pub fn current(m: *const Mask, g: *const Graph, q: *const Query) bool {
-        return m.seq == g.seq and std.mem.eql(u8, m.query[0..m.query_len], q.text());
+    pub fn current(m: *const Mask, g: *const Graph, q: *const Query, problems_only: bool) bool {
+        return m.seq == g.seq and
+            m.problems_only == problems_only and
+            std.mem.eql(u8, m.query[0..m.query_len], q.text());
     }
 };
 
@@ -168,8 +173,12 @@ pub const Mask = struct {
 /// One pass over the nodes, plus one pass over the edges first to learn
 /// each container's image and ports. Asking the graph per node per term
 /// would be the obvious way and is quadratic in the edges.
-pub fn apply(gpa: std.mem.Allocator, g: *const Graph, q: *const Query) !Mask {
-    var m: Mask = .{ .seq = g.seq, .filtering = !q.empty() };
+pub fn apply(gpa: std.mem.Allocator, g: *const Graph, q: *const Query, problems_only: bool) !Mask {
+    var m: Mask = .{
+        .seq = g.seq,
+        .filtering = !q.empty() or problems_only,
+        .problems_only = problems_only,
+    };
     m.query_len = @min(q.text().len, max_query);
     @memcpy(m.query[0..m.query_len], q.text()[0..m.query_len]);
     errdefer m.bits.deinit(gpa);
@@ -197,10 +206,32 @@ pub fn apply(gpa: std.mem.Allocator, g: *const Graph, q: *const Query) !Mask {
         }
     }
 
+    // "Problems only" keeps every node that is not ok and everything
+    // directly linked to one, so a broken container arrives with the
+    // volume it cannot find attached. One hop, not the whole
+    // component: two hops out from a busy image is most of the
+    // machine, which is the view this is meant to replace.
+    var kept: std.DynamicBitSetUnmanaged = .{};
+    defer kept.deinit(gpa);
+    if (problems_only) {
+        kept = try .initEmpty(gpa, g.nodes.items.len);
+        for (g.nodes.items, 0..) |node, i| {
+            if (node.id.len == 0) continue;
+            if (node.status.isBad()) kept.set(i);
+        }
+        for (g.edges.items) |edge| {
+            const a = g.by_id.get(edge.from) orelse continue;
+            const b = g.by_id.get(edge.to) orelse continue;
+            if (g.nodes.items[a].status.isBad()) kept.set(b);
+            if (g.nodes.items[b].status.isBad()) kept.set(a);
+        }
+    }
+
     for (g.nodes.items, 0..) |node, i| {
         if (node.id.len == 0) continue;
         m.total += 1;
         if (!m.filtering) continue;
+        if (problems_only and !kept.isSet(i)) continue;
         if (matches(node, linked.get(@intCast(i)), q)) {
             m.bits.set(i);
             m.shown += 1;
@@ -290,6 +321,15 @@ pub fn describe(buf: []u8, m: *const Mask, q: *const Query) []const u8 {
     if (!m.filtering) {
         return std.fmt.bufPrint(buf, "No filter. {d} nodes.", .{m.total}) catch "No filter.";
     }
+    if (m.problems_only and q.empty()) {
+        if (m.shown == 0) {
+            return std.fmt.bufPrint(buf, "Problems only: nothing is wrong. All {d} nodes are faded.", .{m.total}) catch "Nothing is wrong.";
+        }
+        return std.fmt.bufPrint(buf, "Problems only: {d} of {d} nodes shown, the rest faded.", .{ m.shown, m.total }) catch "Problems only.";
+    }
+    if (m.problems_only) {
+        return std.fmt.bufPrint(buf, "Problems only, filter \"{s}\": {d} of {d} nodes shown, the rest faded.", .{ q.text(), m.shown, m.total }) catch "Problems only.";
+    }
     if (m.shown == 0) {
         return std.fmt.bufPrint(buf, "Filter \"{s}\" matches nothing. All {d} nodes are faded.", .{ q.text(), m.total }) catch "Filter matches nothing.";
     }
@@ -308,4 +348,162 @@ fn containsIgnoringCase(haystack: []const u8, needle: []const u8) bool {
         if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
     }
     return false;
+}
+
+// ---------------------------------------------------------------------
+// The pickers (#28, asked for after the typed box).
+//
+// A typed query is fast once you know it exists, and invisible until
+// then. The pickers are the same filter with its choices shown: each
+// one writes a term into the query text, so there is one filter engine
+// and the box and the pickers cannot disagree. Typing `kind:volume`
+// moves the Kind picker, and moving the Kind picker types it.
+
+/// The statuses offered, in the order they are shown. Index 0 is
+/// "any", which is why these are one longer than `Status`.
+pub const status_choices: []const []const u8 = &.{
+    "Any status", "ok", "failed", "missing", "warning", "stopped", "pending", "unknown",
+};
+
+/// The terms of a query that are not of `field`, written back out.
+///
+/// This is how a picker replaces its own term without touching the
+/// rest of what somebody typed.
+pub fn without(buf: []u8, q: *const Query, field: Field) []const u8 {
+    var w: usize = 0;
+    for (q.terms[0..q.count]) |term| {
+        if (term.field == field) continue;
+        const text = q.of(term);
+        const prefix = prefixOf(term.field);
+        const need = prefix.len + text.len + @as(usize, if (w == 0) 0 else 1);
+        if (w + need > buf.len) break;
+        if (w != 0) {
+            buf[w] = ' ';
+            w += 1;
+        }
+        @memcpy(buf[w..][0..prefix.len], prefix);
+        w += prefix.len;
+        @memcpy(buf[w..][0..text.len], text);
+        w += text.len;
+    }
+    return buf[0..w];
+}
+
+fn prefixOf(f: Field) []const u8 {
+    return switch (f) {
+        .any => "",
+        .kind => "kind:",
+        .status => "status:",
+        .project => "project:",
+        .label => "label:",
+        .image => "image:",
+        .port => "port:",
+    };
+}
+
+/// The query with `field` set to `value`, or with it removed when
+/// `value` is empty.
+pub fn with(buf: []u8, q: *const Query, field: Field, value: []const u8) []const u8 {
+    var rest_buf: [max_query]u8 = undefined;
+    const rest = without(&rest_buf, q, field);
+    if (value.len == 0) {
+        const keep = @min(rest.len, buf.len);
+        @memcpy(buf[0..keep], rest[0..keep]);
+        return buf[0..keep];
+    }
+    const prefix = prefixOf(field);
+    return std.fmt.bufPrint(buf, "{s}{s}{s}{s}", .{
+        rest,
+        if (rest.len == 0) "" else " ",
+        prefix,
+        value,
+    }) catch rest;
+}
+
+/// What `field` is currently set to in a query, or "" for nothing.
+///
+/// The first one wins. Two terms on one field is a contradiction that
+/// matches nothing, and the picker shows the first rather than
+/// pretending to know which was meant.
+pub fn valueOf(q: *const Query, field: Field) []const u8 {
+    for (q.terms[0..q.count]) |term| {
+        if (term.field == field) return q.of(term);
+    }
+    return "";
+}
+
+/// Which choice a picker should be showing, by matching the query
+/// against the list it offers. 0 when nothing matches, which is the
+/// "any" entry.
+pub fn choiceOf(q: *const Query, field: Field, offered: []const []const u8) usize {
+    const value = valueOf(q, field);
+    if (value.len == 0) return 0;
+    for (offered[1..], 1..) |choice, i| {
+        if (std.ascii.eqlIgnoreCase(choice, value)) return i;
+    }
+    return 0;
+}
+
+/// The kinds and projects actually on this machine, for the pickers to
+/// offer.
+///
+/// Built from the graph rather than hard-coded: "volume" and
+/// "container" are always there, but a machine with no Compose project
+/// should not be offered one, and the kinds grow when Kubernetes
+/// lands.
+pub const Choices = struct {
+    kinds: std.ArrayList([]const u8) = .empty,
+    projects: std.ArrayList([]const u8) = .empty,
+    seq: u64 = 0,
+    ready: bool = false,
+
+    pub fn deinit(c: *Choices, gpa: std.mem.Allocator) void {
+        c.kinds.deinit(gpa);
+        c.projects.deinit(gpa);
+        c.* = .{};
+    }
+
+    pub fn current(c: *const Choices, g: *const Graph) bool {
+        return c.ready and c.seq == g.seq;
+    }
+};
+
+/// Gathers the kinds and projects on a machine, each once, sorted.
+///
+/// The strings point into the graph's arena, so these live exactly as
+/// long as the snapshot they came from.
+pub fn choices(gpa: std.mem.Allocator, g: *const Graph) !Choices {
+    var c: Choices = .{ .seq = g.seq, .ready = true };
+    errdefer c.deinit(gpa);
+    try c.kinds.append(gpa, "Any kind");
+    try c.projects.append(gpa, "Any project");
+
+    var kinds: std.StringHashMapUnmanaged(void) = .empty;
+    defer kinds.deinit(gpa);
+    var projects: std.StringHashMapUnmanaged(void) = .empty;
+    defer projects.deinit(gpa);
+
+    for (g.nodes.items) |node| {
+        if (node.id.len == 0) continue;
+        if (!kinds.contains(node.kind)) {
+            try kinds.put(gpa, node.kind, {});
+            try c.kinds.append(gpa, node.kind);
+        }
+        const group = node.group orelse continue;
+        if (!projects.contains(group)) {
+            try projects.put(gpa, group, {});
+            try c.projects.append(gpa, group);
+        }
+    }
+
+    // Sorted, because a picker whose entries move when a container
+    // starts is one nobody can learn the shape of. The "any" entry
+    // stays first.
+    std.mem.sort([]const u8, c.kinds.items[1..], {}, lessAlphabetically);
+    std.mem.sort([]const u8, c.projects.items[1..], {}, lessAlphabetically);
+    return c;
+}
+
+fn lessAlphabetically(_: void, a: []const u8, b: []const u8) bool {
+    return std.mem.order(u8, a, b) == .lt;
 }

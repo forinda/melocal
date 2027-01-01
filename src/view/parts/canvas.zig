@@ -31,6 +31,7 @@ const links = @import("links.zig");
 const layout = @import("layout.zig");
 const status_look = @import("status.zig");
 const filter_part = @import("filter.zig");
+const trace_part = @import("trace.zig");
 const model = @import("../../graph/model.zig");
 
 const Ui = zui.builder.Ui(App);
@@ -790,6 +791,33 @@ fn paint(
             });
         }
 
+        // A traced node gets a ring outside its box: solid for what
+        // would break if this went, dashed for what this needs. The
+        // difference is the shape, not the colour, for the same reason
+        // a status is a shape first.
+        if (app.reach) |reach| {
+            const side = reach.sideOf(box.node);
+            if (side != .none) {
+                const pad = @round(3 * f.scale);
+                const ring: Rect = .{ .x = r.x - pad, .y = r.y - pad, .w = r.w + 2 * pad, .h = r.h + 2 * pad };
+                const ring_w = @max(1, @round(2 * f.scale));
+                const ring_color: zui.Color = switch (side) {
+                    .origin => f.theme.colors.accent,
+                    .upstream, .both => f.theme.colors.invalid,
+                    .downstream, .none => f.theme.colors.text,
+                };
+                switch (side) {
+                    .downstream => try dashedRect(f, ring, ring_w, ring_color, f.scale),
+                    else => try f.draw(.{ .border = .{
+                        .bounds = ring,
+                        .color = ring_color,
+                        .width = if (side == .origin) ring_w * 2 else ring_w,
+                        .radius = .all(radius + pad),
+                    } }),
+                }
+            }
+        }
+
         const outline: ?zui.Color = if (v.selected == n)
             f.theme.colors.accent
         else if (v.hover == n)
@@ -865,7 +893,7 @@ fn paint(
             .label = if (box.group) |name|
                 std.fmt.allocPrint(f.arena, "{s}, project, {s}", .{ name, foldedLine(f, g, p, n, box) }) catch name
             else
-                ui_text(f, node, look.word, joined),
+                traced(f, app, box.node, ui_text(f, node, look.word, joined)),
             .expandable = box.group != null,
             .expanded = false,
             .value = if (node.status.isBad()) (node.reason orelse "") else "",
@@ -880,6 +908,17 @@ fn paint(
 pub const described_at_most = 200;
 
 /// "web, container, running, 3 links" — what one node is, said once.
+/// `text` with what the trace says about this node on the end.
+///
+/// The ring says it on screen; this says it to a reader, which is the
+/// only way the two directions are distinguishable without sight.
+fn traced(f: *zui.Ui.Frame, app: *const App, node: usize, text: []const u8) []const u8 {
+    const reach = app.reach orelse return text;
+    const side = reach.sideOf(node);
+    if (side == .none) return text;
+    return std.fmt.allocPrint(f.arena, "{s}, {s}", .{ text, trace_part.word(side) }) catch text;
+}
+
 fn ui_text(f: *zui.Ui.Frame, node: anytype, word: []const u8, joined: usize) []const u8 {
     return std.fmt.allocPrint(f.arena, "{s}, {s}, {s}, {d} {s}", .{
         node.name,

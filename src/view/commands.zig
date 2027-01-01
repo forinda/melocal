@@ -24,6 +24,8 @@ pub const Name = enum {
     refresh,
     toggle_panel,
     toggle_view,
+    toggle_problems,
+    toggle_trace,
     open_palette,
     quit,
 };
@@ -35,6 +37,10 @@ pub const Context = struct {
     engine_up: bool,
     panel_open: bool,
     showing_table: bool = false,
+    problems_only: bool = false,
+    tracing: bool = false,
+    /// Nothing to trace from without a selection.
+    has_selection: bool = false,
 };
 
 /// Fills `out` and returns it. The actions borrow nothing that does not
@@ -64,6 +70,19 @@ pub fn table(c: Context, out: *[count]zui.Action) []const zui.Action {
             .name = "view.toggle",
             .label = if (c.showing_table) "Show the map" else "Show the table",
             .shortcut = .{ .key = .m, .mods = .{ .ctrl = true } },
+        },
+        .{
+            .name = "view.problems",
+            .label = if (c.problems_only) "Show everything again" else "Problems only",
+            .shortcut = .{ .key = .e, .mods = .{ .ctrl = true } },
+        },
+        .{
+            .name = "view.trace",
+            .label = if (c.tracing) "Stop tracing" else "Trace what this touches",
+            .shortcut = .{ .key = .t, .mods = .{ .ctrl = true } },
+            // Tracing from nothing is nothing, and the palette should
+            // not offer what would do nothing.
+            .enabled = c.tracing or c.has_selection,
         },
         .{
             .name = "palette.open",

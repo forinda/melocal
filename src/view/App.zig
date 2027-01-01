@@ -21,6 +21,7 @@ const links = @import("parts/links.zig");
 const canvas_part = @import("parts/canvas.zig");
 const table_part = @import("parts/table.zig");
 const filter_part = @import("parts/filter.zig");
+const trace_part = @import("parts/trace.zig");
 
 const App = @This();
 
@@ -157,6 +158,29 @@ view: canvas_part.View = .{},
 /// table can never disagree about what matches.
 filter_query: std.ArrayList(u8) = .empty,
 filter_mask: filter_part.Mask = .{},
+/// Hide everything that is fine, and keep what each failure is joined
+/// to (#29).
+problems_only: bool = false,
+/// The pickers: which entry each is showing. They are written from
+/// the query each frame and read back after the screen is built, so
+/// the box and the pickers are one filter rather than two.
+pick_kind: usize = 0,
+pick_status: usize = 0,
+pick_project: usize = 0,
+/// 1 when only problems are shown. A separate field from
+/// `problems_only` because a segmented control binds to an index.
+pick_problems: usize = 0,
+/// What the pickers were last shown as.
+///
+/// Without this there is no telling a picker somebody moved from one
+/// the query moved, and the first version guessed "picker" every time
+/// and so erased anything typed into the box by hand.
+shown_picks: [3]usize = .{ 0, 0, 0 },
+filter_choices: filter_part.Choices = .{},
+/// What the selected node reaches, and what reaches it (#29). Null
+/// when nothing is being traced.
+reach: ?trace_part.Reach = null,
+tracing: bool = false,
 
 /// The table instead of the map (#24).
 ///
@@ -299,6 +323,8 @@ pub fn deinit(app: *App) void {
     app.palette_query.deinit(app.gpa);
     app.filter_query.deinit(app.gpa);
     app.filter_mask.deinit(app.gpa);
+    if (app.reach) |*r| r.deinit(app.gpa);
+    app.filter_choices.deinit(app.gpa);
     if (app.stream) |*stream| stream.close();
     if (app.graph) |*g| g.deinit();
     if (app.placement) |*p| p.deinit(app.gpa);
@@ -583,10 +609,32 @@ fn canvas(app: *const App, ui: *Ui) Ui.Of(.column) {
     }));
 
     const search = ui.searchField("Search", .filter_query);
+    // The pickers: the same filter with its choices shown. A typed
+    // query is fast once you know it exists and invisible until then.
+    // The row wraps. Three pickers side by side want about 600 px,
+    // and on a default window this column has about 550, so without
+    // wrapping the row's minimum width pushed the *column* wider than
+    // the split it sits in and everything inside it, the map
+    // included, was drawn over the panel beside it. One overflowing
+    // row is enough to move everything else.
+    const pickers = ui.row().set(.gap, .sm).set(.wrap, true).mount(.{
+        ui.dropdown("Kind", app.filter_choices.kinds.items, .pick_kind),
+        ui.dropdown("Status", filter_part.status_choices, .pick_status),
+        ui.dropdown("Project", app.filter_choices.projects.items, .pick_project),
+    });
+    // A segmented control rather than a checkbox: zui draws a
+    // checkbox's box 14 px wide, and zui's own audit rejects that
+    // against WCAG 2.5.8's 24 x 24 minimum target.
+    const only = ui.segmented(&.{ "Everything", "Problems only" }, .pick_problems);
     // Said out loud, not only shown by fading: fading is invisible to
     // a screen reader, and a reader who cannot see the map would have
     // no way of knowing anything was hidden.
     const filtered = ui.label(app.filterText(ui)).set(.role, .caption);
+    // The two directions are a ring and a colour on the map, and
+    // neither is anything to a screen reader. This sentence, and the
+    // words on each node in the list, are how they stay apart without
+    // being seen.
+    const traced = ui.label(app.traceText(ui)).set(.role, .caption);
 
     // Two mounts again: a table and a canvas are different widgets.
     if (app.show_table) {
@@ -596,7 +644,10 @@ fn canvas(app: *const App, ui: *Ui) Ui.Of(.column) {
             counts,
             ui.label(app.tableNote()).set(.role, .caption),
             search,
+            pickers,
+            only,
             filtered,
+            traced,
             ui.table(
                 table_part.columns,
                 app.table_rows.items.items.len,
@@ -612,7 +663,10 @@ fn canvas(app: *const App, ui: *Ui) Ui.Of(.column) {
         engine,
         counts,
         search,
+        pickers,
+        only,
         filtered,
+        traced,
         // The map itself. `custom` hands a rect and the frame over, which
         // is how anything that is not a widget gets drawn, and it is
         // where the canvas takes its own input.
@@ -725,7 +779,13 @@ pub fn build(app: *App, f: *zui.Ui.Frame) !void {
     app.followEngine(f);
     app.saveSettings(f);
     app.chooseView();
+    app.clampSplit(f);
+    app.readPickers();
+    app.problems_only = app.pick_problems == 1;
     app.refreshFilter();
+    app.refreshChoices();
+    app.showPickers();
+    app.refreshTrace();
     app.refreshRows();
     app.syncSelection();
     // The table has to exist before the screen is built, because the
@@ -779,6 +839,9 @@ fn buildCommands(app: *App) void {
         .engine_up = app.engine.up,
         .panel_open = app.panel_open,
         .showing_table = app.show_table,
+        .problems_only = app.problems_only,
+        .tracing = app.tracing,
+        .has_selection = app.view.selected != null,
     }, &app.actions);
     _ = commands.paletteItems(acts, &app.palette_items);
     app.action_count = acts.len;
@@ -804,6 +867,18 @@ fn runCommands(app: *App, f: *zui.Ui.Frame) !void {
             },
             .refresh => app.relist(),
             .toggle_panel => app.panel_open = !app.panel_open,
+            .toggle_problems => {
+                app.problems_only = !app.problems_only;
+                app.pick_problems = if (app.problems_only) 1 else 0;
+            },
+            .toggle_trace => {
+                app.tracing = !app.tracing;
+                if (!app.tracing) {
+                    if (app.reach) |*r| r.deinit(app.gpa);
+                    app.filter_choices.deinit(app.gpa);
+                    app.reach = null;
+                }
+            },
             .toggle_view => {
                 app.show_table = !app.show_table;
                 // Chosen now, so the app stops deciding for them.
@@ -1040,9 +1115,11 @@ fn chooseView(app: *App) void {
 fn refreshFilter(app: *App) void {
     const g = app.snapshot() orelse return;
     const q = filter_part.parse(app.filter_query.items);
-    if (app.filter_mask.current(g, &q)) return;
-    const next = filter_part.apply(app.gpa, g, &q) catch return;
+    if (app.filter_mask.current(g, &q, app.problems_only)) return;
+    const next = filter_part.apply(app.gpa, g, &q, app.problems_only) catch return;
     app.filter_mask.deinit(app.gpa);
+    if (app.reach) |*r| r.deinit(app.gpa);
+    app.filter_choices.deinit(app.gpa);
     app.filter_mask = next;
 }
 
@@ -1051,4 +1128,113 @@ pub fn filterText(app: *const App, ui: *Ui) []const u8 {
     const q = filter_part.parse(app.filter_query.items);
     var buf: [filter_part.max_query + 96]u8 = undefined;
     return ui.fmt("{s}", .{filter_part.describe(&buf, &app.filter_mask, &q)});
+}
+
+/// Works out what the selection reaches, when it has changed.
+///
+/// Following the selection rather than freezing on the node the trace
+/// started from: moving the selection while tracing is how somebody
+/// walks a chain, and a trace that stayed behind would be a trace of
+/// where they used to be.
+fn refreshTrace(app: *App) void {
+    if (!app.tracing) return;
+    const g = app.snapshot() orelse return;
+    const p = if (app.placement) |*it| it else return;
+    const box = app.view.selected orelse return;
+    if (box >= p.boxes.items.len) return;
+    const node = p.boxes.items[box].node;
+
+    if (app.reach) |*r| if (r.current(g, node)) return;
+    const next = trace_part.from(app.gpa, g, node) catch return;
+    if (app.reach) |*r| r.deinit(app.gpa);
+    app.filter_choices.deinit(app.gpa);
+    app.reach = next;
+}
+
+/// What the trace is showing, in words, or nothing when not tracing.
+pub fn traceText(app: *const App, ui: *Ui) []const u8 {
+    const r = if (app.reach) |*it| it else return "";
+    const g = app.snapshot() orelse return "";
+    var buf: [256]u8 = undefined;
+    return ui.fmt("{s}", .{trace_part.describe(&buf, r, g)});
+}
+
+/// The kinds and projects the pickers offer, for this snapshot.
+fn refreshChoices(app: *App) void {
+    const g = app.snapshot() orelse return;
+    if (app.filter_choices.current(g)) return;
+    const next = filter_part.choices(app.gpa, g) catch return;
+    app.filter_choices.deinit(app.gpa);
+    app.filter_choices = next;
+}
+
+/// Takes whatever a picker was moved to last frame into the query.
+///
+/// The query is the one source of truth: a picker does not filter
+/// anything itself, it writes a term. That is what keeps the typed box
+/// and the pickers from ever disagreeing, and it means a term somebody
+/// typed by hand moves the picker that owns it.
+fn readPickers(app: *App) void {
+    const q = filter_part.parse(app.filter_query.items);
+    // Against what they were last *shown* as, not against what the
+    // query says now: a term typed into the box also makes those two
+    // differ, and acting on that would throw the typing away.
+    const was = app.shown_picks;
+    const now: [3]usize = .{ app.pick_kind, app.pick_status, app.pick_project };
+    const fields: [3]filter_part.Field = .{ .kind, .status, .project };
+    const lists: [3][]const []const u8 = .{
+        app.filter_choices.kinds.items,
+        filter_part.status_choices,
+        app.filter_choices.projects.items,
+    };
+
+    for (was, now, fields, lists) |before, after, field, list| {
+        if (before == after) continue;
+        // Index 0 is the "any" entry, which means no term at all.
+        const value: []const u8 = if (after == 0 or after >= list.len) "" else list[after];
+        var buf: [filter_part.max_query]u8 = undefined;
+        const text = filter_part.with(&buf, &q, field, value);
+        app.filter_query.clearRetainingCapacity();
+        app.filter_query.appendSlice(app.gpa, text) catch {};
+        return;
+    }
+}
+
+/// Moves the pickers to whatever the query says, so typing a term by
+/// hand is shown in the picker that owns it.
+fn showPickers(app: *App) void {
+    const q = filter_part.parse(app.filter_query.items);
+    app.pick_kind = filter_part.choiceOf(&q, .kind, app.filter_choices.kinds.items);
+    app.pick_status = filter_part.choiceOf(&q, .status, filter_part.status_choices);
+    app.pick_project = filter_part.choiceOf(&q, .project, app.filter_choices.projects.items);
+    app.shown_picks = .{ app.pick_kind, app.pick_status, app.pick_project };
+}
+
+/// The narrowest either side of the split is allowed to get, in
+/// logical pixels.
+///
+/// The left side has to hold a picker, which zui draws about 200 wide
+/// and which cannot shrink; the right has to hold a link's text at
+/// some readable width.
+pub const min_left = 264;
+pub const min_right = 200;
+
+/// Keeps the divider where both sides still fit.
+///
+/// zui's `split` takes a fraction and no minimum, so dragging it far
+/// enough made the left column narrower than its own contents, and a
+/// column is as wide as its widest child whatever the split says: the
+/// map, the pickers and the counts were all drawn straight over the
+/// panel beside them. The two sides were not aware of each other.
+fn clampSplit(app: *App, f: *zui.Ui.Frame) void {
+    const width = f.width / f.scale;
+    if (width <= min_left + min_right) {
+        // Too narrow for both: give what there is to the map rather
+        // than pick an arbitrary split of an impossible space.
+        app.split_at = 1;
+        return;
+    }
+    const lowest = min_left / width;
+    const highest = (width - min_right) / width;
+    app.split_at = std.math.clamp(app.split_at, lowest, highest);
 }

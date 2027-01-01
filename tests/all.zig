@@ -13,6 +13,7 @@
 //! a private function is usually testing the wrong thing.
 
 test {
+    _ = @import("zui_list_clip.zig");
     _ = @import("docker/Client.zig");
     _ = @import("docker/chunks.zig");
     _ = @import("docker/events.zig");
@@ -38,4 +39,5 @@ test {
     _ = @import("view/parts/status.zig");
     _ = @import("view/parts/table.zig");
     _ = @import("view/parts/filter.zig");
+    _ = @import("view/parts/trace.zig");
 }
