@@ -73,6 +73,36 @@ container that no longer exists.
 With no process boundary, steps 1 to 3 are an internal sequence rather than a wire protocol. The numbering
 stays anyway: it is what makes a missed update detectable instead of invisible.
 
+## The shell
+
+`view/App.zig` builds the window's furniture with zui's own widgets, not
+with anything written here:
+
+| what | zui gives it |
+| --- | --- |
+| resizable side panel | `split`, whose divider is a WAI-ARIA window splitter |
+| command palette | `palette`, a combobox over a listbox with fuzzy matching |
+| status bar | `statusBar`, with the `status` role |
+| commands | `Action` plus `action.dispatch` |
+
+The story for this said to take zui-studio's dock and swala's palette.
+Both are now in zui itself, so neither was ported.
+
+`view/commands.zig` is the one table. A `zui.Action` declares a name, a
+label, a shortcut and whether it can run; `dispatch` collects the
+shortcuts pressed, the palette rows chosen and the desktop's activations,
+and hands each trigger back once. A command added to that table reaches
+all three without being wired to any of them.
+
+Two things about it that are easy to get wrong:
+
+- `dispatch` runs **after** the screen is built. A shortcut pressed this
+  frame has not been collected until the widgets have had their chance at
+  the keys, so dispatching first means nothing ever fires.
+- A disabled action is **left out** of the palette, not greyed in it. So
+  `enabled` decides whether a command can be found, not only whether it
+  can be run.
+
 ## Checking the stop-and-start path
 
 Killing the engine the machine actually uses would stop whatever is running on

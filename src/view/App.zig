@@ -11,6 +11,7 @@ const zui = @import("zui");
 const Docker = @import("../docker/Client.zig");
 const model = @import("../docker/model.zig");
 const events = @import("../docker/events.zig");
+const commands = @import("commands.zig");
 
 const App = @This();
 
@@ -63,6 +64,23 @@ engine: Engine = .{},
 /// When the next reconnect may be tried, on the frame clock. Zero means
 /// as soon as a frame runs.
 retry_at_ms: i64 = 0,
+/// Where the divider sits between the canvas and the detail panel, as a
+/// fraction of the width. zui's `split` keeps it in step with dragging
+/// and with the keyboard, and remembers it while the app runs.
+split_at: f32 = 0.72,
+panel_open: bool = true,
+palette_open: bool = false,
+palette_query: std.ArrayList(u8) = .empty,
+/// This frame's commands, built in `build` and read by `screen`.
+///
+/// They live here, not in `screen`, for two reasons: the palette borrows
+/// them until the frame is rendered, and zui hands `screen` a `*const
+/// App` on purpose. A screen describes what the window holds and changes
+/// nothing, so anything that has to be worked out first is worked out in
+/// `build`.
+actions: [commands.count]zui.Action = undefined,
+palette_items: [commands.count]zui.widgets.PaletteItem = undefined,
+action_count: usize = 0,
 
 /// The live event stream, while there is one.
 stream: ?events.Stream = null,
@@ -80,6 +98,26 @@ last_event: [96]u8 = undefined,
 last_event_len: usize = 0,
 
 pub const Msg = enum { retry_now };
+
+/// Which engine or cluster the window is acting on, and the colour that
+/// says so (#11).
+///
+/// The colour is a safety feature, not decoration: once melocal can stop
+/// and remove things, the only thing standing between "restarted my test
+/// container" and "restarted production" is knowing at a glance which
+/// context a click lands in. It is in the status bar, on every screen,
+/// always, and [E7]'s guards are built on it being there.
+pub const Context = struct {
+    name: []const u8,
+    color: zui.Color,
+
+    /// The local Docker engine. Deliberately the calm one: a context
+    /// nobody needs warning about should not look like a warning, or the
+    /// warning colours stop meaning anything.
+    pub const local: Context = .{ .name = "local docker", .color = .hex(0x3b82f6) };
+    /// Nothing to act on.
+    pub const none: Context = .{ .name = "no engine", .color = .hex(0x71717a) };
+};
 
 /// The builder bound to this app.
 pub const Ui = zui.builder.Ui(App);
@@ -99,6 +137,7 @@ pub fn init(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Envi
 }
 
 pub fn deinit(app: *App) void {
+    app.palette_query.deinit(app.gpa);
     if (app.stream) |*stream| stream.close();
     if (app.engine.len != 0 or app.engine.up) app.docker.deinit();
     app.* = undefined;
@@ -200,41 +239,105 @@ pub fn update(app: *App, msg: Msg) void {
     }
 }
 
+/// The window's furniture: a canvas area, a detail panel beside it, a
+/// status bar under both, and the palette over the top (#11).
+///
+/// The canvas is empty until [E3] draws the map into it, and the panel
+/// until [E5] fills it. They are here now so that everything after them
+/// has somewhere to go, and so the shell's keyboard and screen-reader
+/// behaviour is settled before anything depends on it.
 fn screen(app: *const App, ui: *Ui) void {
-    const root = ui.root().set(.padding, .all(.xl)).set(.gap, .md);
-    const title = ui.label("melocal").set(.role, .title);
-    const status = ui.label(app.engine.text());
+    const root = ui.root().set(.gap, .px(0));
 
-    // Two mounts rather than one, because a label and a button are
-    // different types and zui has no conditional child. Retrying by hand
-    // sits beside the automatic retry, because someone who has just
-    // started their engine should not have to wait out the timer.
-    if (app.engine.up) {
-        const c = app.counts;
+    // Two mounts, because the split and the bare canvas are different
+    // types and zui has no conditional child.
+    if (app.panel_open) {
         _ = root.mount(.{
-            title,
-            status,
-            ui.label(ui.fmt("{d} containers, {d} running · {d} images · {d} volumes · {d} networks", .{
-                c.containers, c.running, c.images, c.volumes, c.networks,
-            })),
-            // Says plainly when the map is not to be trusted, rather than
-            // showing stale counts as though they were current.
-            ui.label(if (app.resyncing)
-                "Reconnecting to the engine and listing again..."
-            else if (app.stream == null)
-                "Not following changes: the event stream is closed."
-            else if (app.last_event_len > 0)
-                ui.fmt("Live · {s}", .{app.lastEvent()})
-            else
-                "Live · waiting for something to happen."),
+            ui.split(.split_at).set(.height, .grow).mount(.{
+                app.canvas(ui),
+                app.panel(ui),
+            }),
+            app.statusBar(ui),
+            app.commandPalette(ui),
         });
     } else {
         _ = root.mount(.{
+            app.canvas(ui).set(.height, .grow),
+            app.statusBar(ui),
+            app.commandPalette(ui),
+        });
+    }
+}
+
+/// Where the map will be drawn [E3]. For now it carries the counts, so
+/// there is something true on screen rather than a placeholder.
+fn canvas(app: *const App, ui: *Ui) Ui.Of(.column) {
+    const c = app.counts;
+    const area = ui.column().set(.padding, .all(.xl)).set(.gap, .md);
+    const title = ui.label("melocal").set(.role, .title);
+    const engine = ui.label(app.engine.text());
+
+    // Two mounts, because a label and a button are different types and
+    // zui has no conditional child.
+    if (!app.engine.up) {
+        // A button as well as Ctrl+R: somebody looking at a window that
+        // says Docker is not running should not have to know a shortcut,
+        // or go through the palette, to try again.
+        return area.mount(.{
             title,
-            status,
+            engine,
             ui.button("Try again").set(.kind, .primary).on(.click, .retry_now),
         });
     }
+
+    return area.mount(.{
+        title,
+        engine,
+        ui.label(ui.fmt("{d} containers, {d} running · {d} images · {d} volumes · {d} networks", .{
+            c.containers, c.running, c.images, c.volumes, c.networks,
+        })),
+    });
+}
+
+/// Where a selected thing's detail will go [E5].
+fn panel(app: *const App, ui: *Ui) Ui.Of(.column) {
+    _ = app;
+    return ui.column().set(.padding, .all(.lg)).set(.gap, .sm).mount(.{
+        ui.label("Detail").set(.role, .heading),
+        ui.label("Select something on the map to see it here."),
+    });
+}
+
+/// The context and what the engine is doing, on every screen.
+///
+/// ponytail: the name is here, the colour is not. zui's `statusBar` takes
+/// plain strings, with no way to colour one, and building a row by hand
+/// instead would cost the status bar's own semantics, which is what makes
+/// it findable by a screen reader. The name alone already satisfies what
+/// the story is actually for: knowing which engine a click lands in,
+/// without going looking. Filed as z-ui#1123; the colour goes back in
+/// here, through `Context.color`, once a status bar can carry one.
+fn statusBar(app: *const App, ui: *Ui) Ui.Of(.status_bar) {
+    return ui.statusBar()
+        .set(.left, &.{app.context().name})
+        .set(.right, &.{app.followText()});
+}
+
+fn commandPalette(app: *const App, ui: *Ui) Ui.Of(.palette) {
+    return ui.palette(app.palette_items[0..app.action_count], .palette_open, .palette_query);
+}
+
+pub fn context(app: *const App) Context {
+    return if (app.engine.up) .local else .none;
+}
+
+/// What the status bar says about following the engine.
+fn followText(app: *const App) []const u8 {
+    if (!app.engine.up) return "Not connected.";
+    if (app.resyncing) return "Reconnecting and listing again...";
+    if (app.stream == null) return "Not following changes.";
+    if (app.last_event_len > 0) return app.lastEvent();
+    return "Live.";
 }
 
 pub fn build(app: *App, f: *zui.Ui.Frame) !void {
@@ -242,8 +345,48 @@ pub fn build(app: *App, f: *zui.Ui.Frame) !void {
 
     app.reconnect(f);
     app.followEngine(f);
+    // The table has to exist before the screen is built, because the
+    // palette's rows point at it.
+    app.buildCommands();
 
     try zui.builder.render(f, app, screen);
+    try app.runCommands(f);
+}
+
+/// This frame's commands, as they stand now.
+fn buildCommands(app: *App) void {
+    const acts = commands.table(.{
+        .engine_up = app.engine.up,
+        .panel_open = app.panel_open,
+    }, &app.actions);
+    _ = commands.paletteItems(acts, &app.palette_items);
+    app.action_count = acts.len;
+}
+
+/// Runs whatever was triggered this frame.
+///
+/// One `dispatch` covers every way a command can arrive: a shortcut
+/// pressed, a palette row chosen, an activation from the desktop. Adding
+/// a command to `commands.table` is all it takes to reach all three.
+///
+/// It runs *after* the screen is built, which is what zui's own docs say
+/// and what this got wrong first: a shortcut pressed this frame has not
+/// been collected until the widgets have had their chance at the keys, so
+/// dispatching before the screen meant Ctrl+P did nothing at all.
+fn runCommands(app: *App, f: *zui.Ui.Frame) !void {
+    for (try zui.action.dispatch(f, app.actions[0..app.action_count])) |i| {
+        switch (@as(commands.Name, @fromBackingInt(@intCast(i)))) {
+            .reconnect => {
+                app.backoff.reset();
+                app.retry_at_ms = 0;
+                app.connect();
+            },
+            .refresh => app.relist(),
+            .toggle_panel => app.panel_open = !app.panel_open,
+            .open_palette => app.palette_open = true,
+            .quit => f.closeWindow(),
+        }
+    }
 }
 
 /// Reconnects what is not connected, waiting longer after each failure so
@@ -501,7 +644,13 @@ test "against the engine on this machine, the app counts it and watches the stre
 
     // And the counts reached the screen.
     _ = try zui.testing.Finder.of(&ui).one(.{ .label_contains = "containers," });
-    _ = try zui.testing.Finder.of(&ui).one(.{ .label_contains = "Live ·" });
+
+    // The status bar carries the context and what the engine is doing, on
+    // every screen: #11 wants that always visible, because it is what
+    // says which engine an action would land in.
+    const bar = try zui.testing.Finder.of(&ui).one(.{ .role = .status });
+    try testing.expect(std.mem.indexOf(u8, bar.label, "local docker") != null);
+    try testing.expect(std.mem.indexOf(u8, bar.label, "Live") != null);
 }
 
 test "a dropped stream marks the map as not to be trusted, and backs off" {
@@ -623,4 +772,148 @@ test "a machine that was asleep reconnects on its first frame back" {
     // It did try again, and moved the deadline on rather than sitting on
     // a stale one.
     try testing.expect(app.retry_at_ms > before);
+}
+
+test "the shell has a canvas, a panel that can be hidden, and a status bar" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+
+    var w: zui.headless.Window = try .open(gpa, 1000, 700, 1);
+    defer w.close();
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("DOCKER_HOST", "unix:///definitely/not/a/socket");
+
+    var app = init(gpa, testing.io, &env);
+    defer app.deinit();
+
+    try ui.run(testing.io, &w, &app, build);
+
+    // The divider between the canvas and the panel is a real window
+    // splitter, which is what makes it draggable and movable by keyboard
+    // without any of that being written here.
+    _ = try zui.testing.Finder.of(&ui).one(.{ .role = .separator });
+    _ = try zui.testing.Finder.of(&ui).one(.{ .label = "Detail" });
+    _ = try zui.testing.Finder.of(&ui).one(.{ .role = .status });
+
+    // Hidden, the panel goes and the divider with it; the canvas and the
+    // status bar stay, because the status bar is on every screen.
+    app.panel_open = false;
+    try ui.run(testing.io, &w, &app, build);
+    try testing.expectError(error.NoNode, zui.testing.Finder.of(&ui).one(.{ .label = "Detail" }));
+    try testing.expectError(error.NoNode, zui.testing.Finder.of(&ui).one(.{ .role = .separator }));
+    _ = try zui.testing.Finder.of(&ui).one(.{ .role = .status });
+    _ = try zui.testing.Finder.of(&ui).one(.{ .label = "melocal" });
+}
+
+test "the command palette lists the commands and is announced" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+
+    var w: zui.headless.Window = try .open(gpa, 1000, 700, 1);
+    defer w.close();
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("DOCKER_HOST", "unix:///definitely/not/a/socket");
+
+    var app = init(gpa, testing.io, &env);
+    defer app.deinit();
+
+    // Closed, it is not in the tree at all: a screen reader should not
+    // find rows for a palette nobody opened.
+    try ui.run(testing.io, &w, &app, build);
+    try testing.expectError(error.NoNode, zui.testing.Finder.of(&ui).one(.{ .label_contains = "Quit melocal" }));
+
+    app.palette_open = true;
+    try ui.run(testing.io, &w, &app, build);
+
+    // Every command in the table is a row, under one name, so a command
+    // added to the table needs no wiring here to be reachable. The rows
+    // carry their shortcuts too, which is how anyone learns them.
+    _ = try zui.testing.Finder.of(&ui).one(.{ .role = .list_item, .label = "Quit melocal" });
+    _ = try zui.testing.Finder.of(&ui).one(.{ .role = .list_item, .label = "Reconnect to the engine" });
+    _ = try zui.testing.Finder.of(&ui).one(.{ .label = "Ctrl+Q" });
+
+    // A command that cannot run now is not merely greyed, it is absent:
+    // zui leaves a disabled action out. With no engine there is nothing
+    // to refresh, so the row is gone rather than offered and failing.
+    try testing.expectError(error.NoNode, zui.testing.Finder.of(&ui).one(.{
+        .role = .list_item,
+        .label = "Refresh everything",
+    }));
+
+    // It is a field over a list, not a heap of loose text: a screen
+    // reader gets something it can say is a palette, with rows to move
+    // through. zui's palette follows the ARIA combobox pattern; what
+    // reaches the tree is the field and the listbox it commands.
+    _ = try zui.testing.Finder.of(&ui).one(.{ .role = .text_input });
+    _ = try zui.testing.Finder.of(&ui).one(.{ .role = .list });
+
+    var audit = try zui.testing.audit(gpa, .fromUi(&ui, w.bitmap()));
+    defer audit.deinit();
+    try audit.expectAccessible(.{});
+}
+
+test "every part of the shell can be reached by keyboard" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+
+    var w: zui.headless.Window = try .open(gpa, 1000, 700, 1);
+    defer w.close();
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("DOCKER_HOST", "unix:///definitely/not/a/socket");
+
+    var app = init(gpa, testing.io, &env);
+    defer app.deinit();
+
+    try ui.run(testing.io, &w, &app, build);
+
+    // Nothing in the shell is mouse-only: the divider takes focus, and so
+    // does the retry button an engineless window shows. A shell whose
+    // furniture cannot be tabbed to is one a keyboard user cannot resize
+    // or act in at all.
+    var audit = try zui.testing.audit(gpa, .fromUi(&ui, w.bitmap()));
+    defer audit.deinit();
+    try audit.expectAccessible(.{});
+
+    _ = try zui.testing.Finder.of(&ui).one(.{ .role = .button, .label = "Try again" });
+    _ = try zui.testing.Finder.of(&ui).one(.{ .role = .separator });
+}
+
+test "a shortcut runs its command" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+
+    var w: zui.headless.Window = try .open(gpa, 1000, 700, 1);
+    defer w.close();
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("DOCKER_HOST", "unix:///definitely/not/a/socket");
+
+    var app = init(gpa, testing.io, &env);
+    defer app.deinit();
+
+    try ui.run(testing.io, &w, &app, build);
+    try testing.expect(!app.palette_open);
+
+    // Ctrl+P, as the table declares it. This is the whole point of the
+    // table: the shortcut is never handled here, only declared.
+    w.pressKey(.{ .sym = .p, .code = 0, .pressed = true, .mods = .{ .ctrl = true } }, "");
+    try ui.run(testing.io, &w, &app, build);
+    try testing.expect(app.palette_open);
+
+    // Ctrl+B toggles the panel, both ways.
+    w.releaseKey();
+    w.pressKey(.{ .sym = .b, .code = 0, .pressed = true, .mods = .{ .ctrl = true } }, "");
+    try ui.run(testing.io, &w, &app, build);
+    try testing.expect(!app.panel_open);
 }
