@@ -158,6 +158,12 @@ view: canvas_part.View = .{},
 /// table can never disagree about what matches.
 filter_query: std.ArrayList(u8) = .empty,
 filter_mask: filter_part.Mask = .{},
+/// What the map is grouped by (#30).
+group_by: canvas_part.By = .project,
+/// The label key `group_by` uses when it is `.label`, owned here
+/// because the query it came from is not a snapshot's to keep.
+group_label: std.ArrayList(u8) = .empty,
+
 /// Hide everything that is fine, and keep what each failure is joined
 /// to (#29).
 problems_only: bool = false,
@@ -170,6 +176,8 @@ pick_project: usize = 0,
 /// 1 when only problems are shown. A separate field from
 /// `problems_only` because a segmented control binds to an index.
 pick_problems: usize = 0,
+/// Which entry the grouping picker is showing.
+pick_group: usize = 0,
 /// What the pickers were last shown as.
 ///
 /// Without this there is no telling a picker somebody moved from one
@@ -322,6 +330,7 @@ pub fn deinit(app: *App) void {
     if (app.log) |*log| log.close();
     app.palette_query.deinit(app.gpa);
     app.filter_query.deinit(app.gpa);
+    app.group_label.deinit(app.gpa);
     app.filter_mask.deinit(app.gpa);
     if (app.reach) |*r| r.deinit(app.gpa);
     app.filter_choices.deinit(app.gpa);
@@ -444,6 +453,7 @@ pub fn relist(app: *App) void {
         &next,
         &app.layout_memory.?,
         .{ .names = &app.collapsed },
+        app.group_by,
     ) catch {
         next.deinit();
         return;
@@ -625,7 +635,10 @@ fn canvas(app: *const App, ui: *Ui) Ui.Of(.column) {
     // A segmented control rather than a checkbox: zui draws a
     // checkbox's box 14 px wide, and zui's own audit rejects that
     // against WCAG 2.5.8's 24 x 24 minimum target.
-    const only = ui.segmented(&.{ "Everything", "Problems only" }, .pick_problems);
+    const only = ui.row().set(.gap, .sm).set(.wrap, true).mount(.{
+        ui.segmented(&.{ "Everything", "Problems only" }, .pick_problems),
+        ui.dropdown("Group by", group_choices, .pick_group),
+    });
     // Said out loud, not only shown by fading: fading is invisible to
     // a screen reader, and a reader who cannot see the map would have
     // no way of knowing anything was hidden.
@@ -781,6 +794,7 @@ pub fn build(app: *App, f: *zui.Ui.Frame) !void {
     app.chooseView();
     app.clampSplit(f);
     app.readPickers();
+    app.readGrouping();
     app.problems_only = app.pick_problems == 1;
     app.refreshFilter();
     app.refreshChoices();
@@ -1029,6 +1043,7 @@ pub fn relayout(app: *App) void {
         g,
         &app.layout_memory.?,
         .{ .names = &app.collapsed },
+        app.group_by,
     ) catch return;
     if (app.placement) |*old| old.deinit(app.gpa);
     app.placement = next;
@@ -1237,4 +1252,43 @@ fn clampSplit(app: *App, f: *zui.Ui.Frame) void {
     const lowest = min_left / width;
     const highest = (width - min_right) / width;
     app.split_at = std.math.clamp(app.split_at, lowest, highest);
+}
+
+/// What the map can be grouped by, in the picker's order.
+///
+/// Namespace and cluster node, which #30 also asks for, are not here:
+/// nothing has a namespace until #8, and a picker offering choices
+/// that do nothing is worse than one that is short.
+pub const group_choices: []const []const u8 = &.{ "Project", "Context", "Nothing" };
+
+/// Takes a grouping the picker was moved to, and lays out again.
+///
+/// The selection is kept across the regroup by remembering which
+/// *node* was selected rather than which box: every box index changes
+/// when the areas do, so keeping the index would silently select
+/// something else, which is worse than losing the selection outright.
+fn readGrouping(app: *App) void {
+    const want: canvas_part.By = switch (app.pick_group) {
+        0 => .project,
+        1 => .context,
+        else => .none,
+    };
+    if (want.eql(app.group_by)) return;
+
+    const node = blk: {
+        const p = if (app.placement) |*it| it else break :blk null;
+        const box = app.view.selected orelse break :blk null;
+        if (box >= p.boxes.items.len) break :blk null;
+        break :blk p.boxes.items[box].node;
+    };
+
+    app.group_by = want;
+    // Grouping decides which area a node is in, and the remembered
+    // slots are per area, so they mean nothing under a new grouping.
+    if (app.layout_memory) |*m| m.clear();
+    app.relayout();
+
+    if (node) |n| {
+        if (app.placement) |*p| app.view.selected = p.boxOfNode(n);
+    }
 }

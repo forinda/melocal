@@ -45,6 +45,7 @@ pub const place = layout.place;
 pub const placeSome = layout.placeSome;
 pub const Collapsed = layout.Collapsed;
 pub const Memory = layout.Memory;
+pub const By = layout.By;
 pub const node_w = layout.node_w;
 pub const node_h = layout.node_h;
 pub const gap_x = layout.gap_x;

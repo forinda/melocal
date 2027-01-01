@@ -31,6 +31,7 @@
 //! the shape of this.
 
 const std = @import("std");
+const model = @import("../../graph/model.zig");
 const Graph = @import("../../graph/Graph.zig");
 
 /// A node box, in document units.
@@ -297,17 +298,74 @@ pub const Collapsed = struct {
 
 const empty_set: std.StringHashMapUnmanaged(void) = .empty;
 
+/// What decides which box a node is drawn inside (#30).
+///
+/// The map is only as useful as its grouping: by Compose project is
+/// right on a laptop with ten projects, by context is right when two
+/// engines are in play, and by a label is what somebody reaches for
+/// when their own convention is the one that matters.
+///
+/// Namespace and cluster-node are the Kubernetes ones this issue also
+/// asks for. They are not here because no node has a namespace yet:
+/// they belong with #8, and adding empty cases now would be a picker
+/// offering two choices that do nothing.
+pub const By = union(enum) {
+    /// The Compose project, or a namespace when there is one.
+    project,
+    /// The engine and context a thing came from: "local docker".
+    context,
+    /// The value of one label, for somebody's own convention.
+    label: []const u8,
+    /// No grouping at all: everything loose, laid out by layer.
+    none,
+
+    pub fn eql(a: By, b: By) bool {
+        if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+        return switch (a) {
+            .label => std.mem.eql(u8, a.label, b.label),
+            else => true,
+        };
+    }
+
+    /// What to call this in a sentence.
+    pub fn word(by: By) []const u8 {
+        return switch (by) {
+            .project => "project",
+            .context => "context",
+            .label => "label",
+            .none => "nothing",
+        };
+    }
+};
+
+/// Which area a node belongs to, or "" for none.
+///
+/// The string belongs to the graph's arena or is static, so it lives
+/// as long as the snapshot the node came from.
+pub fn areaOf(node: model.Node, by: By) []const u8 {
+    return switch (by) {
+        .project => node.group orelse "",
+        .context => node.context,
+        .none => "",
+        .label => |key| {
+            const labels = node.labels orelse return "";
+            return labels.map.get(key) orelse "";
+        },
+    };
+}
+
 /// Lays the graph out, keeping what it can where it was.
 ///
 /// `memory` is read and written: it is what makes a second call on a
 /// slightly different graph leave the unchanged part alone. Pass a fresh
 /// one to lay out from nothing.
 pub fn place(gpa: std.mem.Allocator, g: *const Graph, memory: *Memory) !Placement {
-    return placeSome(gpa, g, memory, .none);
+    return placeSome(gpa, g, memory, .none, .project);
 }
 
-/// As `place`, with some groups folded into one node each.
-pub fn placeSome(gpa: std.mem.Allocator, g: *const Graph, memory: *Memory, collapsed: Collapsed) !Placement {
+/// As `place`, with some groups folded into one node each, grouped by
+/// whatever `by` says.
+pub fn placeSome(gpa: std.mem.Allocator, g: *const Graph, memory: *Memory, collapsed: Collapsed, by: By) !Placement {
     var p: Placement = .{ .seq = g.seq };
     errdefer p.deinit(gpa);
 
@@ -322,7 +380,7 @@ pub fn placeSome(gpa: std.mem.Allocator, g: *const Graph, memory: *Memory, colla
         try pending.append(arena, .{
             .node = i,
             .key = node.layout_key,
-            .area = node.group orelse "",
+            .area = areaOf(node, by),
             .layer = layerOf(node.kind),
         });
     }

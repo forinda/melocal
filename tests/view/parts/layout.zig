@@ -584,7 +584,7 @@ test "a collapsed project is one node standing for all of it" {
     defer set.deinit(gpa);
     try folded(gpa, &set, &.{"shop"});
 
-    var p = try subject.placeSome(gpa, &g, &memory, .{ .names = &set });
+    var p = try subject.placeSome(gpa, &g, &memory, .{ .names = &set }, .project);
     defer p.deinit(gpa);
 
     // Four shop containers become one box that says so; blog's three
@@ -632,7 +632,7 @@ test "collapsing a project and opening it again moves nothing" {
     try aMachine(&g, 9);
 
     {
-        var p = try subject.placeSome(gpa, &g, &memory, .{ .names = &set });
+        var p = try subject.placeSome(gpa, &g, &memory, .{ .names = &set }, .project);
         defer p.deinit(gpa);
         for (p.boxes.items) |box| {
             try keys.append(gpa, try gpa.dupe(u8, g.nodes.items[box.node].layout_key));
@@ -643,7 +643,7 @@ test "collapsing a project and opening it again moves nothing" {
     // Folded...
     try folded(gpa, &set, &.{"shop"});
     {
-        var p = try subject.placeSome(gpa, &g, &memory, .{ .names = &set });
+        var p = try subject.placeSome(gpa, &g, &memory, .{ .names = &set }, .project);
         defer p.deinit(gpa);
         // Everything outside the folded project is exactly where it
         // was: a collapsed group keeps the room it had, which is what
@@ -659,7 +659,7 @@ test "collapsing a project and opening it again moves nothing" {
     // ...and open again, back to exactly the first layout.
     _ = set.remove("shop");
     {
-        var p = try subject.placeSome(gpa, &g, &memory, .{ .names = &set });
+        var p = try subject.placeSome(gpa, &g, &memory, .{ .names = &set }, .project);
         defer p.deinit(gpa);
         try testing.expectEqual(keys.items.len, p.boxes.items.len);
         for (keys.items, was.items) |key, old| {
@@ -736,7 +736,7 @@ test "every node points at a box, folded or not" {
     defer set.deinit(gpa);
     try folded(gpa, &set, &.{"blog"});
 
-    var p = try subject.placeSome(gpa, &g, &memory, .{ .names = &set });
+    var p = try subject.placeSome(gpa, &g, &memory, .{ .names = &set }, .project);
     defer p.deinit(gpa);
 
     // Nothing is left without a box: an edge ending on a node that
@@ -749,4 +749,185 @@ test "every node points at a box, folded or not" {
         };
         try testing.expect(box < p.boxes.items.len);
     }
+}
+
+// ---------------------------------------------------------------------
+// Grouping by something other than the Compose project (#30).
+
+/// Adds a node with a context and a label, for the groupings that are
+/// not the Compose project.
+fn addRich(g: *Graph, key: []const u8, kind: []const u8, group: []const u8, context: []const u8, labels: ?melocal.graph.model.StringMap, id: []const u8) !void {
+    try g.add(.{
+        .id = id,
+        .layout_key = key,
+        .engine = .docker,
+        .context = context,
+        .kind = kind,
+        .name = key,
+        .group = if (group.len == 0) null else group,
+        .status = .ok,
+        .reason = "",
+        .labels = labels,
+    });
+}
+
+/// The areas a placement ended up with, sorted.
+fn areasOf(gpa: std.mem.Allocator, p: *const subject.Placement) ![][]const u8 {
+    var out: std.ArrayList([]const u8) = .empty;
+    errdefer out.deinit(gpa);
+    for (p.groups.items) |group| try out.append(gpa, group.name);
+    const slice = try out.toOwnedSlice(gpa);
+    std.mem.sort([]const u8, slice, {}, struct {
+        fn lt(_: void, a: []const u8, b: []const u8) bool {
+            return std.mem.order(u8, a, b) == .lt;
+        }
+    }.lt);
+    return slice;
+}
+
+test "grouping by project, by context and by nothing each give different areas" {
+    const gpa = testing.allocator;
+    var g: Graph = .init(gpa);
+    defer g.deinit();
+    try addRich(&g, "a", "container", "shop", "local docker", null, "a");
+    try addRich(&g, "b", "container", "shop", "local docker", null, "b");
+    try addRich(&g, "c", "container", "blog", "remote docker", null, "c");
+    try addRich(&g, "d", "volume", "", "remote docker", null, "d");
+
+    {
+        var memory: subject.Memory = .init(gpa);
+        defer memory.deinit();
+        var p = try subject.placeSome(gpa, &g, &memory, .none, .project);
+        defer p.deinit(gpa);
+        const areas = try areasOf(gpa, &p);
+        defer gpa.free(areas);
+        try testing.expectEqual(@as(usize, 2), areas.len);
+        try testing.expectEqualStrings("blog", areas[0]);
+        try testing.expectEqualStrings("shop", areas[1]);
+    }
+    {
+        var memory: subject.Memory = .init(gpa);
+        defer memory.deinit();
+        var p = try subject.placeSome(gpa, &g, &memory, .none, .context);
+        defer p.deinit(gpa);
+        const areas = try areasOf(gpa, &p);
+        defer gpa.free(areas);
+        try testing.expectEqual(@as(usize, 2), areas.len);
+        try testing.expectEqualStrings("local docker", areas[0]);
+        try testing.expectEqualStrings("remote docker", areas[1]);
+    }
+    {
+        // Grouped by nothing, there are no boxes at all and everything
+        // is loose: an area per node would be noise, not grouping.
+        var memory: subject.Memory = .init(gpa);
+        defer memory.deinit();
+        var p = try subject.placeSome(gpa, &g, &memory, .none, .none);
+        defer p.deinit(gpa);
+        try testing.expectEqual(@as(usize, 0), p.groups.items.len);
+        try testing.expect(p.loose != null);
+    }
+}
+
+test "grouping by a label puts the ones sharing a value together" {
+    const gpa = testing.allocator;
+    var g: Graph = .init(gpa);
+    defer g.deinit();
+
+    var platform: melocal.graph.model.StringMap = .{};
+    defer platform.map.deinit(gpa);
+    try platform.map.put(gpa, "team", "platform");
+    var web: melocal.graph.model.StringMap = .{};
+    defer web.map.deinit(gpa);
+    try web.map.put(gpa, "team", "web");
+
+    try addRich(&g, "a", "container", "shop", "local docker", platform, "a");
+    try addRich(&g, "b", "container", "blog", "local docker", platform, "b");
+    try addRich(&g, "c", "container", "shop", "local docker", web, "c");
+    // No such label: loose, not in an area called "".
+    try addRich(&g, "d", "container", "shop", "local docker", null, "d");
+
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var p = try subject.placeSome(gpa, &g, &memory, .none, .{ .label = "team" });
+    defer p.deinit(gpa);
+
+    const areas = try areasOf(gpa, &p);
+    defer gpa.free(areas);
+    try testing.expectEqual(@as(usize, 2), areas.len);
+    try testing.expectEqualStrings("platform", areas[0]);
+    try testing.expectEqualStrings("web", areas[1]);
+
+    // Grouping cuts across projects: the two platform containers are
+    // in different Compose projects and are drawn together anyway,
+    // which is the whole reason to group by a label.
+    const a = p.boxes.items[p.boxOfNode(g.by_id.get("a").?).?];
+    const b = p.boxes.items[p.boxOfNode(g.by_id.get("b").?).?];
+    try testing.expect(a.group == null and b.group == null);
+    try testing.expectEqualStrings("platform", areaNameAt(&p, a));
+    try testing.expectEqualStrings("platform", areaNameAt(&p, b));
+}
+
+/// Which area's box a placed box sits inside.
+fn areaNameAt(p: *const subject.Placement, box: subject.Box) []const u8 {
+    for (p.groups.items) |group| {
+        if (box.x >= group.x and box.y >= group.y and
+            box.x + box.w <= group.x + group.w and
+            box.y + box.h <= group.y + group.h) return group.name;
+    }
+    return "";
+}
+
+test "a node with no value for the grouping is loose rather than in an empty area" {
+    const gpa = testing.allocator;
+    var g: Graph = .init(gpa);
+    defer g.deinit();
+    try addRich(&g, "a", "container", "shop", "local docker", null, "a");
+    try addRich(&g, "b", "volume", "", "local docker", null, "b");
+
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var p = try subject.placeSome(gpa, &g, &memory, .none, .project);
+    defer p.deinit(gpa);
+
+    // An area called "" would be drawn as a box with no name on it,
+    // which reads as a project somebody forgot to name.
+    for (p.groups.items) |group| try testing.expect(group.name.len > 0);
+    try testing.expect(p.loose != null);
+}
+
+test "every node is placed exactly once whatever it is grouped by" {
+    const gpa = testing.allocator;
+    var g: Graph = .init(gpa);
+    defer g.deinit();
+    try aMachine(&g, 6);
+
+    const groupings = [_]subject.By{ .project, .context, .none, .{ .label = "team" } };
+    for (groupings) |by| {
+        var memory: subject.Memory = .init(gpa);
+        defer memory.deinit();
+        var p = try subject.placeSome(gpa, &g, &memory, .none, by);
+        defer p.deinit(gpa);
+
+        var seen: std.AutoHashMapUnmanaged(usize, void) = .empty;
+        defer seen.deinit(gpa);
+        for (p.boxes.items) |box| {
+            try testing.expect(!seen.contains(box.node));
+            try seen.put(gpa, box.node, {});
+        }
+        try testing.expectEqual(g.liveNodes(), p.boxes.items.len);
+    }
+}
+
+test "a grouping says what it is in a word, and no two say the same" {
+    const all = [_]subject.By{ .project, .context, .none, .{ .label = "team" } };
+    for (all, 0..) |a, i| {
+        try testing.expect(subject.By.word(a).len > 0);
+        for (all[i + 1 ..]) |b| {
+            try testing.expect(!std.mem.eql(u8, subject.By.word(a), subject.By.word(b)));
+        }
+    }
+    // Two labels on different keys are not the same grouping.
+    try testing.expect(!subject.By.eql(.{ .label = "team" }, .{ .label = "tier" }));
+    try testing.expect(subject.By.eql(.{ .label = "team" }, .{ .label = "team" }));
+    try testing.expect(!subject.By.eql(.project, .context));
 }
