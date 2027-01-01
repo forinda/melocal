@@ -320,7 +320,7 @@ fn followEngine(app: *App, f: *zui.Ui.Frame) void {
             _ = stream.drain(arena_state.allocator(), &seen, Seen.take) catch {
                 finished = true;
             };
-            if (stream.ended) finished = true;
+            if (stream.ended()) finished = true;
         }
 
         // The engine said something changed, so the snapshot is stale.

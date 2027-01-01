@@ -17,6 +17,8 @@ const std = @import("std");
 const Io = std.Io;
 const Client = @import("Client.zig");
 const model = @import("model.zig");
+const Body = @import("stream.zig").Body;
+const Chunks = @import("chunks.zig").Chunks;
 
 /// Who an event happened to.
 pub const Actor = struct {
@@ -70,168 +72,26 @@ pub const Event = struct {
     }
 };
 
-/// Decodes a chunked body from bytes that arrive in pieces.
-///
-/// Kept apart from the socket so it can be tested against recorded bytes
-/// fed in any split, which is the only way to be sure a chunk broken
-/// across two reads is handled. std's chunk reader wants to fill its
-/// buffer, which would block a frame; this one only ever returns what it
-/// already holds.
-pub const Chunks = struct {
-    /// Bytes read but not yet consumed.
-    buf: std.ArrayList(u8) = .empty,
-    /// The chunk just decoded, copied out so that consuming the raw
-    /// bytes cannot invalidate it.
-    payload: std.ArrayList(u8) = .empty,
-    /// Bytes still owed for the chunk being read, or null between chunks.
-    remaining: ?usize = null,
-    /// The body said it was finished (a zero-length chunk).
-    done: bool = false,
-
-    pub const max_chunk = 1 << 20;
-
-    pub fn deinit(c: *Chunks, gpa: std.mem.Allocator) void {
-        c.buf.deinit(gpa);
-        c.payload.deinit(gpa);
-        c.* = .{};
-    }
-
-    pub fn push(c: *Chunks, gpa: std.mem.Allocator, bytes: []const u8) !void {
-        try c.buf.appendSlice(gpa, bytes);
-    }
-
-    /// The next complete chunk's payload, or null when more bytes are
-    /// needed. Valid until the next call to `next`.
-    pub fn next(c: *Chunks, gpa: std.mem.Allocator) !?[]const u8 {
-        while (true) {
-            if (c.done) return null;
-
-            if (c.remaining == null) {
-                // A chunk starts with its length in hex, then CRLF.
-                const crlf = std.mem.indexOf(u8, c.buf.items, "\r\n") orelse return null;
-                const header = c.buf.items[0..crlf];
-                // A chunk extension follows a semicolon; Docker sends none.
-                const semi = std.mem.indexOfScalar(u8, header, ';') orelse header.len;
-                const len = std.fmt.parseInt(usize, std.mem.trim(u8, header[0..semi], " "), 16) catch
-                    return error.BadChunkHeader;
-                if (len > max_chunk) return error.ChunkTooLarge;
-                c.remaining = len;
-                try c.consume(gpa, crlf + 2);
-                if (len == 0) {
-                    c.done = true;
-                    return null;
-                }
-                continue;
-            }
-
-            const want = c.remaining.?;
-            // The payload, then its trailing CRLF.
-            if (c.buf.items.len < want + 2) return null;
-            if (!std.mem.eql(u8, c.buf.items[want .. want + 2], "\r\n")) return error.BadChunkHeader;
-
-            // Copied out before the raw bytes are dropped: returning a
-            // slice into `buf` and consuming it later is a contract
-            // nobody remembers, and an event is a few hundred bytes.
-            c.payload.clearRetainingCapacity();
-            try c.payload.appendSlice(gpa, c.buf.items[0..want]);
-            c.remaining = null;
-            try c.consume(gpa, want + 2);
-            return c.payload.items;
-        }
-    }
-
-    fn consume(c: *Chunks, gpa: std.mem.Allocator, n: usize) !void {
-        _ = gpa;
-        std.mem.copyForwards(u8, c.buf.items, c.buf.items[n..]);
-        c.buf.shrinkRetainingCapacity(c.buf.items.len - n);
-    }
-};
-
-/// Reads whatever has already arrived into `buf` and returns how much.
-/// Zero means the engine hung up.
-///
-/// Two things this cannot be written the obvious way:
-///
-/// `Io.net.Stream.read` does not compile in Zig 0.17.0. It destructures
-/// `ReadResult`, a struct with named fields, as if it were a tuple.
-///
-/// `Reader.readSliceShort` reads until the buffer is **full** or the
-/// stream ends, neither of which ever happens on `/events`: asking it for
-/// 16 KiB of a stream that sends 350 bytes an hour hangs until the engine
-/// stops. So `fill(1)` waits for the first byte and `buffered()` takes
-/// exactly what came with it, which is the "read what is there" this
-/// needs. `buf` is the reader's own buffer, so the bytes are already in
-/// place and nothing is copied twice.
-///
-/// ponytail: `fill(1)` waits if nothing has arrived. Only called from a
-/// frame that `Sources.watchFd` said was readable, so a byte is there.
-/// Make the socket non-blocking if that stops being true.
-fn readSome(socket: Io.net.Stream, io: Io, buf: []u8) !usize {
-    var stream_reader = socket.reader(io, buf);
-    stream_reader.interface.fill(1) catch |err| switch (err) {
-        error.EndOfStream => return 0,
-        // The real cause is stashed on the reader; losing it would leave
-        // the UI with nothing useful to say.
-        error.ReadFailed => return stream_reader.err orelse err,
-    };
-    return stream_reader.interface.bufferedLen();
-}
-
 /// A connection to `/events`, readable without blocking.
+/// The event stream: `/events`, decoded into `Event` values.
 pub const Stream = struct {
-    gpa: std.mem.Allocator,
-    io: Io,
-    socket: Io.net.Stream,
-    chunks: Chunks = .{},
-    /// Set once the engine hung up, so the caller knows to relist.
-    ended: bool = false,
+    body: Body,
 
-    /// Opens the stream and reads past the response head, leaving the
-    /// body ready. The head arrives at once, so this one read is the
-    /// only blocking call in this file.
     pub fn open(gpa: std.mem.Allocator, io: Io, socket_path: []const u8, api: Client.Version) !Stream {
-        const address: Io.net.UnixAddress = try .init(socket_path);
-        const socket = try address.connect(io);
-        errdefer socket.close(io);
-
-        var out: [512]u8 = undefined;
-        var writer = socket.writer(io, &out);
-        try writer.interface.print(
-            "GET /v{f}/events HTTP/1.1\r\nHost: localhost\r\n\r\n",
-            .{api},
-        );
-        try writer.interface.flush();
-
-        var s: Stream = .{ .gpa = gpa, .io = io, .socket = socket };
-        errdefer s.chunks.deinit(gpa);
-
-        // Read until the blank line that ends the head, keeping whatever
-        // body bytes came with it.
-        var head: std.ArrayList(u8) = .empty;
-        defer head.deinit(gpa);
-        while (std.mem.indexOf(u8, head.items, "\r\n\r\n") == null) {
-            var buf: [4096]u8 = undefined;
-            const n = try readSome(socket, io, &buf);
-            if (n == 0) return error.EngineHungUp;
-            try head.appendSlice(gpa, buf[0..n]);
-            if (head.items.len > 16 << 10) return error.HeadTooLarge;
-        }
-
-        const split = std.mem.indexOf(u8, head.items, "\r\n\r\n").?;
-        const status_line = head.items[0..@min(split, 15)];
-        if (std.mem.indexOf(u8, status_line, " 200") == null) return error.EngineRefused;
-        try s.chunks.push(gpa, head.items[split + 4 ..]);
-        return s;
+        return .{ .body = try .open(gpa, io, socket_path, api, "/events") };
     }
 
-    /// The socket, for `Sources.watchFd`.
     pub fn handle(s: *const Stream) std.posix.fd_t {
-        return s.socket.socket.handle;
+        return s.body.handle();
     }
 
     pub fn close(s: *Stream) void {
-        s.socket.close(s.io);
-        s.chunks.deinit(s.gpa);
+        s.body.close();
+    }
+
+    /// Set once the engine hung up, so the caller knows to relist.
+    pub fn ended(s: *const Stream) bool {
+        return s.body.ended;
     }
 
     /// Reads whatever has arrived and calls `onEvent` for each complete
@@ -246,17 +106,11 @@ pub const Stream = struct {
         context: anytype,
         comptime onEvent: fn (@TypeOf(context), Event) void,
     ) !usize {
-        var buf: [16 << 10]u8 = undefined;
-        const n = try readSome(s.socket, s.io, &buf);
-        if (n == 0) {
-            s.ended = true;
-        } else {
-            try s.chunks.push(s.gpa, buf[0..n]);
-        }
+        _ = try s.body.fill();
 
         var count: usize = 0;
         while (true) {
-            const payload = try s.chunks.next(s.gpa) orelse break;
+            const payload = try s.body.next(s.body.gpa) orelse break;
             // One event per chunk, newline-terminated.
             const line = std.mem.trim(u8, payload, " \r\n");
             if (line.len == 0) continue;
@@ -264,7 +118,7 @@ pub const Stream = struct {
             onEvent(context, event);
             count += 1;
         }
-        if (s.chunks.done) s.ended = true;
+        if (s.body.chunks.done) s.body.ended = true;
         return count;
     }
 };
@@ -415,38 +269,6 @@ test "noise that changes no node is filtered, real changes are not" {
     for (noise) |e| try testing.expect(!e.changesGraph());
 }
 
-test "a malformed chunk header is an error, not a wrong read" {
-    const gpa = testing.allocator;
-
-    for ([_][]const u8{
-        "zzzz\r\nhello\r\n",
-        "1000000\r\n", // past max_chunk
-    }) |bad| {
-        var chunks: Chunks = .{};
-        defer chunks.deinit(gpa);
-        try chunks.push(gpa, bad);
-        try testing.expect(std.meta.isError(chunks.next(gpa)));
-    }
-
-    // A payload whose trailing CRLF is wrong is refused too.
-    var chunks: Chunks = .{};
-    defer chunks.deinit(gpa);
-    try chunks.push(gpa, "5\r\nhelloXX");
-    try testing.expectError(error.BadChunkHeader, chunks.next(gpa));
-}
-
-test "the zero-length chunk ends the body" {
-    const gpa = testing.allocator;
-    var chunks: Chunks = .{};
-    defer chunks.deinit(gpa);
-
-    try chunks.push(gpa, "5\r\nhello\r\n0\r\n\r\n");
-    const first = (try chunks.next(gpa)).?;
-    try testing.expectEqualStrings("hello", first);
-    try testing.expectEqual(@as(?[]const u8, null), try chunks.next(gpa));
-    try testing.expect(chunks.done);
-}
-
 test "backoff doubles to a ceiling and resets" {
     var b: Backoff = .{};
     try testing.expectEqual(@as(u32, 250), b.next());
@@ -474,7 +296,7 @@ test "against the engine on this machine, the stream opens and is readable" {
     defer stream.close();
 
     // The head was read and the body is ready; nothing has ended.
-    try testing.expect(!stream.ended);
+    try testing.expect(!stream.ended());
     try testing.expect(stream.handle() >= 0);
 
     // Not drained here. `drain` waits for its first byte, and on an idle
@@ -598,12 +420,12 @@ test "an engine that hangs up mid-stream ends the stream" {
     // Drain until the engine is gone, as a frame would across several
     // readable notifications.
     var rounds: usize = 0;
-    while (!stream.ended and rounds < 50) : (rounds += 1) {
+    while (!stream.ended() and rounds < 50) : (rounds += 1) {
         _ = stream.drain(arena, &collected, Collected.take) catch break;
     }
 
     // The hang-up was noticed, and nothing that arrived was lost.
-    try testing.expect(stream.ended);
+    try testing.expect(stream.ended());
     try testing.expect(collected.list.items.len >= 6);
     try testing.expectEqualStrings("create", collected.list.items[0].Action);
 }

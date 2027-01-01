@@ -1,3 +1,6 @@
 # HTTP chunk framing is CRLF: rewriting the line endings of a recorded
 # stream would change the chunk lengths and break the decoder's tests.
 *.chunked -text
+# Recorded log frames: an 8-byte binary header per frame, and payloads
+# that may hold CRLF. Git must not touch a byte of either.
+*.bin -text
