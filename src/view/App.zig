@@ -83,6 +83,15 @@ retry_at_ms: i64 = 0,
 /// value it writes has to be one of those, and the store is told when it
 /// has moved.
 split_at: f32 = 0.72,
+/// The rail's share of the window's width.
+rail_at: f32 = 0.22,
+/// What that share is while the rail is shut. A field because
+/// `ui.split` binds to one, and never moved.
+rail_shut: f32 = 0,
+/// Whether the rail of controls is shown.
+rail_open: bool = true,
+/// Whether the window is wide enough for the detail panel at all.
+panel_fits: bool = true,
 panel_open: bool = true,
 /// Settings on disk, or null when they could not be opened at all. A
 /// melocal that cannot write its config is still a working melocal, so
@@ -234,6 +243,17 @@ table_rows: table_part.Rows = .{},
 /// By name rather than by index, so folding survives a relist: the
 /// point of collapsing a project is that it stays collapsed.
 collapsed: std.StringHashMapUnmanaged(void) = .empty,
+/// Whether the first machine has been listed yet.
+started: bool = false,
+/// How far the map reaches around the selection: 0 is everything.
+///
+/// One hop by default. Nothing is selected on the first frame, so it
+/// changes nothing until somebody clicks a container, and then it is
+/// already doing the thing they wanted.
+pick_focus: usize = 1,
+/// What the mask was last narrowed around, so it is rebuilt when the
+/// selection moves.
+focused: ?usize = null,
 /// Which link the panel is showing, as an index into `graph.edges`.
 /// `zui.widgets.list` writes this itself when a row is clicked or the
 /// keys move, so there is no message for it. Reset by every relist,
@@ -258,6 +278,14 @@ pub const Msg = enum {
     /// The selected link is a guess, and it is wrong. Remembered, so it
     /// stays gone after a restart.
     dismiss_link,
+    /// The header's panel toggles. The same things the commands do,
+    /// reachable by pressing something that is on the screen: a panel
+    /// that can only be opened by knowing a shortcut, or by finding a
+    /// row in the palette, is a panel most people will never open
+    /// again once they have shut it.
+    show_rail,
+    show_panel,
+    show_other_view,
 };
 
 /// Which engine or cluster the window is acting on, and the colour that
@@ -485,6 +513,33 @@ pub fn relist(app: *App) void {
     app.snapshots += 1;
     next.seq = app.snapshots;
 
+    // Every project folded, the first time a machine is listed.
+    //
+    // Four hundred nodes at once is not a map, it is a wall: a reader
+    // cannot tell what anything is or why it is where it is, and the
+    // only thing the window says is that there is a lot. Folded, the
+    // same machine is a dozen projects somebody can read in a glance
+    // and open the one they came for. Only on the first list, so a
+    // project somebody opened stays open when the engine says
+    // something changed.
+    // Containers, the first time a machine is listed.
+    //
+    // Four hundred nodes at once is not a map, it is a wall: a reader
+    // cannot tell what anything is or why it is where it is, and the
+    // only thing the window says is that there is a lot. The question
+    // people actually arrive with is about a container, and there are
+    // forty-six of those. The rest of the machine is one click away:
+    // pick a container and the map becomes that container and what it
+    // touches.
+    //
+    // Done by setting the kind picker rather than by a hidden rule,
+    // so the rail says "Kind: container" and the reason the other
+    // nodes are not there is written on the screen.
+    if (!app.started) {
+        app.started = true;
+        app.startOnContainers(&next);
+    }
+
     // Laid out before the swap, so a failure here leaves the old
     // snapshot and its placement alone rather than half-replacing them.
     if (app.layout_memory == null) app.layout_memory = .init(app.gpa);
@@ -593,6 +648,12 @@ fn reason(err: anyerror) []const u8 {
 pub fn update(app: *App, msg: Msg) void {
     switch (msg) {
         .dismiss_link => app.dismissSelected(),
+        .show_rail => app.rail_open = !app.rail_open,
+        .show_panel => app.panel_open = !app.panel_open,
+        .show_other_view => {
+            app.show_table = !app.show_table;
+            app.view_chosen = true;
+        },
         .retry_now => {
             // Somebody who has just started their engine should not wait
             // out a backoff that grew while it was down.
@@ -613,135 +674,198 @@ pub fn update(app: *App, msg: Msg) void {
 fn screen(app: *const App, ui: *Ui) void {
     const root = ui.root().set(.gap, .px(0));
 
-    // Two mounts, because the split and the bare canvas are different
-    // types and zui has no conditional child.
-    if (app.panel_open) {
-        _ = root.mount(.{
-            ui.split(.split_at).set(.height, .grow).mount(.{
-                app.canvas(ui),
-                links.panel(app, ui),
-            }),
-            app.statusBar(ui),
-            app.commandPalette(ui),
+    // The shape every tool that draws a map of something settles on: a
+    // thin bar across the top, a rail of controls down one side, the
+    // map with everything that is left, and what is selected down the
+    // other side. Controls in a stack above the map was the wrong
+    // shape: they take the window's height, which is the scarcest
+    // thing a map has, and they take it whether anybody is using them
+    // or not.
+    const body = if (app.rail_open)
+        ui.split(.rail_at).set(.height, .grow).mount(.{
+            app.rail(ui),
+            app.stage(ui),
+        })
+    else
+        ui.split(.rail_shut).set(.height, .grow).mount(.{
+            ui.column(),
+            app.stage(ui),
         });
-    } else {
-        _ = root.mount(.{
-            app.canvas(ui).set(.height, .grow),
-            app.statusBar(ui),
-            app.commandPalette(ui),
-        });
-    }
+
+    _ = root.mount(.{
+        app.header(ui),
+        body,
+        app.statusBar(ui),
+        app.commandPalette(ui),
+    });
 }
 
-/// Where the map will be drawn [E3]. For now it carries the counts, so
-/// there is something true on screen rather than a placeholder.
-fn canvas(app: *const App, ui: *Ui) Ui.Of(.column) {
+/// The bar across the top: what this is, and what it is looking at.
+///
+/// One line, because a header is a label and not a panel. The counts
+/// sit beside the name rather than under it for the same reason.
+fn header(app: *const App, ui: *Ui) Ui.Of(.row) {
     const c = app.counts;
-    const area = ui.column().set(.height, .grow).set(.padding, .all(.xl)).set(.gap, .md);
-    const title = ui.label("melocal").set(.role, .title);
-    const engine = ui.label(app.engine.text());
+    const bar = ui.row()
+        .set(.padding, .{ .top = .md, .bottom = .md, .left = .lg, .right = .lg })
+        .set(.gap, .lg)
+        .set(.cross_align, .center);
 
-    // Two mounts, because a label and a button are different types and
-    // zui has no conditional child.
     if (!app.engine.up) {
-        // A button as well as Ctrl+R: somebody looking at a window that
-        // says Docker is not running should not have to know a shortcut,
-        // or go through the palette, to try again.
-        return area.mount(.{
-            title,
-            engine,
+        // The reason is said once, in the middle of the window where
+        // the eye is, not here as well: twice is a thing a reader has
+        // to check is the same thing.
+        return bar.mount(.{
+            ui.label("melocal").set(.role, .heading).set(.width, .grow),
+            // A button as well as Ctrl+R: somebody looking at a window
+            // that says Docker is not running should not have to know
+            // a shortcut, or go through the palette, to try again.
             ui.button("Try again").set(.kind, .primary).on(.click, .retry_now),
         });
     }
 
-    const counts = ui.label(ui.fmt("{d} containers, {d} running · {d} images · {d} volumes · {d} networks", .{
-        c.containers, c.running, c.images, c.volumes, c.networks,
-    }));
-
-    const search = ui.searchField("Search", .filter_query);
-    // The pickers: the same filter with its choices shown. A typed
-    // query is fast once you know it exists and invisible until then.
-    // The row wraps. Three pickers side by side want about 600 px,
-    // and on a default window this column has about 550, so without
-    // wrapping the row's minimum width pushed the *column* wider than
-    // the split it sits in and everything inside it, the map
-    // included, was drawn over the panel beside it. One overflowing
-    // row is enough to move everything else.
-    const pickers = ui.row().set(.gap, .sm).set(.wrap, true).mount(.{
-        ui.dropdown("Kind", app.filter_choices.kinds.items, .pick_kind),
-        ui.dropdown("Status", filter_part.status_choices, .pick_status),
-        ui.dropdown("Project", app.filter_choices.projects.items, .pick_project),
+    // The toggles live here, as buttons, because a panel somebody can
+    // only open by knowing a shortcut or finding a palette row is a
+    // panel most people will never open again once it is shut.
+    const lucide = zui.icons.lucide;
+    return bar.mount(.{
+        ui.iconButton(
+            if (app.rail_open) lucide.panel_left_close else lucide.panel_left_open,
+            if (app.rail_open) "Hide the controls" else "Show the controls",
+        ).set(.variant, .flat).on(.click, .show_rail),
+        ui.label("melocal").set(.role, .heading),
+        ui.label(ui.fmt("{d} containers, {d} running · {d} images · {d} volumes · {d} networks", .{
+            c.containers, c.running, c.images, c.volumes, c.networks,
+        })).set(.role, .caption).set(.width, .grow),
+        ui.label(app.engine.text()).set(.role, .caption),
+        ui.iconButton(
+            if (app.show_table) lucide.map else lucide.table_2,
+            if (app.show_table) "Show the map" else "Show the table",
+        ).set(.variant, .flat).on(.click, .show_other_view),
+        ui.iconButton(
+            if (app.panel_open) lucide.panel_right_close else lucide.panel_right_open,
+            if (app.panel_open) "Hide the details" else "Show the details",
+        ).set(.variant, .flat).on(.click, .show_panel),
     });
-    // A segmented control rather than a checkbox: zui draws a
-    // checkbox's box 14 px wide, and zui's own audit rejects that
-    // against WCAG 2.5.8's 24 x 24 minimum target.
-    const only = ui.row().set(.gap, .sm).set(.wrap, true).mount(.{
-        ui.segmented(&.{ "Everything", "Problems only" }, .pick_problems),
-        ui.dropdown("Group by", group_choices, .pick_group),
+}
+
+/// The rail of controls down the left.
+///
+/// Everything stacked and full width, which is what a narrow column
+/// is for: the three pickers used to sit in a row that had to wrap,
+/// and a wrapping row is a row that did not fit.
+fn rail(app: *const App, ui: *Ui) Ui.Of(.column) {
+    const column = ui.column()
+        .set(.height, .grow)
+        .set(.padding, .all(.lg))
+        .set(.gap, .sm);
+
+    if (!app.engine.up) return column.mount(.{
+        ui.label("Nothing to filter until an engine answers.").set(.role, .caption),
+    });
+
+    // Headings, because the controls below them say their values and
+    // not their names: a picker reading "Any project" and one reading
+    // "Project" are a filter and a grouping, and nothing on either
+    // says which. A word over each group is cheaper than a label on
+    // every control and leaves the rail narrow.
+    return column.mount(.{
+        ui.label("Filter").set(.role, .caption).set(.weight, .bold),
+        ui.searchField("Search", .filter_query),
+        // The pickers: the same filter with its choices shown. A typed
+        // query is fast once you know it exists and invisible until
+        // then.
+        ui.dropdown("Kind", app.filter_choices.kinds.items, .pick_kind).set(.width, .grow),
+        ui.dropdown("Status", filter_part.status_choices, .pick_status).set(.width, .grow),
+        ui.dropdown("Project", app.filter_choices.projects.items, .pick_project).set(.width, .grow),
+        // A segmented control rather than a checkbox: zui draws a
+        // checkbox's box 14 px wide, and zui's own audit rejects that
+        // against WCAG 2.5.8's 24 x 24 minimum target.
+        ui.segmented(&.{ "Everything", "Problems" }, .pick_problems).set(.width, .grow),
+        ui.separator(),
+        ui.label("Show around the selection").set(.role, .caption).set(.weight, .bold),
+        ui.dropdown("Reach", focus_choices, .pick_focus).set(.width, .grow),
+        ui.separator(),
+        ui.label("Group by").set(.role, .caption).set(.weight, .bold),
+        ui.dropdown("Group by", group_choices, .pick_group).set(.width, .grow),
+        ui.separator(),
+        ui.label("Views").set(.role, .caption).set(.weight, .bold),
         // The name a view is saved under, and renamed to. The palette
         // cannot take free text, so this box is where the words come
         // from and the palette is where the doing happens.
-        ui.searchField("View name", .view_name),
+        ui.searchField("Name this view", .view_name),
+        ui.label(app.view_note.items).set(.role, .caption),
+        ui.separator(),
+        // Said out loud, not only shown by fading: fading is invisible
+        // to a screen reader, and a reader who cannot see the map
+        // would have no way of knowing anything was hidden.
+        ui.label(app.filterText(ui)).set(.role, .caption),
+        // The two directions are a ring and a colour on the map, and
+        // neither is anything to a screen reader. This sentence, and
+        // the words on each node in the list, are how they stay apart
+        // without being seen.
+        ui.label(app.traceText(ui)).set(.role, .caption),
     });
-    // What a restored view could not find. Empty most of the time,
-    // and a label rather than a dialog: it is worth saying and not
-    // worth interrupting anybody over.
-    const view_note = ui.label(app.view_note.items).set(.role, .caption);
-    // Said out loud, not only shown by fading: fading is invisible to
-    // a screen reader, and a reader who cannot see the map would have
-    // no way of knowing anything was hidden.
-    const filtered = ui.label(app.filterText(ui)).set(.role, .caption);
-    // The two directions are a ring and a colour on the map, and
-    // neither is anything to a screen reader. This sentence, and the
-    // words on each node in the list, are how they stay apart without
-    // being seen.
-    const traced = ui.label(app.traceText(ui)).set(.role, .caption);
+}
+
+/// The map, or the table, with the detail panel beside it.
+fn stage(app: *const App, ui: *Ui) Ui.Of(.split) {
+    // Two mounts, because zui has no conditional child and the panel
+    // is either there or it is not. When it is not, the second side
+    // is an empty column the split gives no room to.
+    if (app.panel_open and app.panel_fits) {
+        return ui.split(.split_at).set(.height, .grow).mount(.{
+            app.view_area(ui),
+            links.panel(app, ui),
+        });
+    }
+    return ui.split(.split_at).set(.height, .grow).mount(.{
+        app.view_area(ui),
+        ui.column(),
+    });
+}
+
+/// What the middle shows: the map, or the same machine as a table.
+fn view_area(app: *const App, ui: *Ui) Ui.Of(.column) {
+    const area = ui.column().set(.height, .grow).set(.width, .grow).set(.gap, .sm);
+
+    if (!app.engine.up) {
+        return area.set(.padding, .all(.lg)).mount(.{
+            ui.label(app.engine.text()),
+        });
+    }
 
     // Two mounts again: a table and a canvas are different widgets.
     if (app.show_table) {
-        return area.mount(.{
-            title,
-            engine,
-            counts,
+        return area.set(.padding, .all(.lg)).mount(.{
             ui.label(app.tableNote()).set(.role, .caption),
-            search,
-            pickers,
-            only,
-            view_note,
-            filtered,
-            traced,
             ui.table(
                 table_part.columns,
                 app.table_rows.items.items.len,
                 .table_selection,
                 .table_sort,
                 tableCell,
-            ).set(.label, "Everything on this machine").set(.height, .grow),
+            ).set(.label, "Everything on this machine").set(.height, .grow).set(.width, .grow),
         });
     }
 
     return area.mount(.{
-        title,
-        engine,
-        counts,
-        search,
-        pickers,
-        only,
-        view_note,
-        filtered,
-        traced,
-        // The map itself. `custom` hands a rect and the frame over, which
-        // is how anything that is not a widget gets drawn, and it is
-        // where the canvas takes its own input.
-        // Both ways: a custom node has no contents to size itself from,
-        // so without these it is handed a rect of no width and draws
-        // nothing at all, which looks exactly like a broken renderer.
+        // The map itself. `custom` hands a rect and the frame over,
+        // which is how anything that is not a widget gets drawn, and
+        // it is where the canvas takes its own input.
+        //
+        // Both ways: a custom node has no contents to size itself
+        // from, so without these it is handed a rect of no width and
+        // draws nothing at all, which looks exactly like a broken
+        // renderer.
         ui.custom(app.mutable(), canvas_part.draw)
             .set(.height, .grow)
             .set(.width, .grow),
     });
 }
 
+/// Where the map will be drawn [E3]. For now it carries the counts, so
+/// there is something true on screen rather than a placeholder.
 /// The app, mutably, for `ui.custom`.
 ///
 /// A screen function is handed `*const App` because describing a screen
@@ -838,6 +962,15 @@ pub fn build(app: *App, f: *zui.Ui.Frame) !void {
         app.toggleGroup(name);
     }
 
+    // A node let go of last frame. Same reason as the fold above: the
+    // new position is in the layout memory, and reading it means
+    // laying the map out again, which frees what that frame was
+    // drawing from.
+    if (app.view.dropped) {
+        app.view.dropped = false;
+        app.keepSelectionThrough(relayoutOnly);
+    }
+
     app.reconnect(f);
     app.followEngine(f);
     app.saveSettings(f);
@@ -915,6 +1048,7 @@ fn buildCommands(app: *App) void {
     const acts = commands.table(.{
         .engine_up = app.engine.up,
         .panel_open = app.panel_open,
+        .rail_open = app.rail_open,
         .showing_table = app.show_table,
         .problems_only = app.problems_only,
         .tracing = app.tracing,
@@ -922,6 +1056,7 @@ fn buildCommands(app: *App) void {
         .can_save_view = views_part.usable(app.view_name.items) != null,
         .view_open = app.open_view != null,
         .pinned = app.selectedIsPinned(),
+        .moved = app.selectedWasMoved(),
     }, app.actions[0..commands.count]);
     // The saved views are commands too, two each: the palette is
     // where #30 asks for them to be listed, and a view nobody can
@@ -980,9 +1115,13 @@ fn runCommands(app: *App, f: *zui.Ui.Frame) !void {
             },
             .refresh => app.relist(),
             .toggle_panel => app.panel_open = !app.panel_open,
+            .toggle_rail => app.rail_open = !app.rail_open,
+            .fold_all => app.foldAll(),
+            .open_all => app.openEveryProject(),
             .save_view => app.saveView(),
             .rename_view => app.renameView(),
             .pin_selected => app.togglePin(),
+            .put_back => app.putSelectedBack(),
             .toggle_problems => {
                 app.problems_only = !app.problems_only;
                 app.pick_problems = if (app.problems_only) 1 else 0;
@@ -1232,13 +1371,59 @@ fn chooseView(app: *App) void {
 fn refreshFilter(app: *App) void {
     const g = app.snapshot() orelse return;
     const q = filter_part.parse(app.filter_query.items);
-    if (app.filter_mask.current(g, &q, app.problems_only)) return;
-    const next = filter_part.apply(app.gpa, g, &q, app.problems_only, &app.pinned) catch return;
+    const focus = app.focusNow();
+    if (app.filter_mask.current(g, &q, app.problems_only) and
+        std.meta.eql(focus, app.focused)) return;
+
+    var next = filter_part.apply(app.gpa, g, &q, app.problems_only, &app.pinned) catch return;
+    if (focus) |origin| app.narrowToFocus(g, &next, origin);
+
+    // What somebody has narrowed to is what the window should be full
+    // of; the map frames it on the next frame, when it has a rectangle.
+    app.view.refit = true;
     app.filter_mask.deinit(app.gpa);
     if (app.reach) |*r| r.deinit(app.gpa);
     app.filter_choices.deinit(app.gpa);
     app.filter_mask = next;
+    app.focused = focus;
 }
+
+/// What the map is focused on, if anything.
+///
+/// A focus is the selection, so nothing new has to be picked: looking
+/// at something and narrowing to it are one move.
+fn focusNow(app: *const App) ?usize {
+    if (app.pick_focus == 0) return null;
+    return app.selectedNode();
+}
+
+/// Makes the map about one thing and what is around it.
+///
+/// This replaces the filter rather than being ANDed with it, and that
+/// is the point. The filter says what somebody can pick from; once
+/// they have picked, what is around their pick is the answer, whether
+/// or not the things around it are the kind they were searching. A
+/// container focused while the kind picker says "container" has to
+/// show its volumes, or focusing it has told nobody anything.
+fn narrowToFocus(app: *App, g: *const Graph, mask: *filter_part.Mask, origin: usize) void {
+    var near = filter_part.near(app.gpa, g, origin, app.pick_focus) catch return;
+    defer near.deinit(app.gpa);
+
+    var shown: usize = 0;
+    for (0..g.nodes.items.len) |i| {
+        if (near.isSet(i)) {
+            mask.bits.set(i);
+            shown += 1;
+        } else {
+            mask.bits.unset(i);
+        }
+    }
+    mask.shown = shown;
+    mask.filtering = true;
+}
+
+/// How far a focus reaches, as the rail offers it.
+pub const focus_choices: []const []const u8 = &.{ "Everything", "What it touches", "Two hops", "Three hops" };
 
 /// What the filter is doing, in words.
 pub fn filterText(app: *const App, ui: *Ui) []const u8 {
@@ -1334,6 +1519,15 @@ fn showPickers(app: *App) void {
 /// and which cannot shrink; the right has to hold a link's text at
 /// some readable width.
 pub const min_left = 264;
+/// What the rail may not be narrower or wider than, in logical pixels.
+///
+/// Narrower and it cannot hold a dropdown's label; wider and it is
+/// taking room from the thing it is a rail for.
+pub const min_rail = 252;
+/// As far as a divider may be pushed: far enough to be shut, not so
+/// far that the divider itself is off the window.
+const shut = 0.97;
+pub const max_rail = 380;
 pub const min_right = 200;
 
 /// Keeps the divider where both sides still fit.
@@ -1345,15 +1539,40 @@ pub const min_right = 200;
 /// panel beside them. The two sides were not aware of each other.
 fn clampSplit(app: *App, f: *zui.Ui.Frame) void {
     const width = f.width / f.scale;
-    if (width <= min_left + min_right) {
-        // Too narrow for both: give what there is to the map rather
-        // than pick an arbitrary split of an impossible space.
-        app.split_at = 1;
+    if (width <= 0) return;
+
+    // The rail first: it takes from the whole window, and what is
+    // left is what the map and the panel divide between them.
+    //
+    // The bounds are checked against each other before they are used.
+    // On a window narrower than about 500 px the rail's minimum is
+    // more than half of it, so the low bound passes the high one and
+    // `std.math.clamp` asserts: a crash on resize, which is exactly
+    // what a minimum was supposed to prevent.
+    const rail_low = min_rail / width;
+    const rail_high = @min(max_rail / width, 0.5);
+    app.rail_at = if (rail_low > rail_high)
+        rail_high
+    else
+        std.math.clamp(app.rail_at, rail_low, rail_high);
+
+    const stage_w = width * (1 - app.rail_at);
+    if (stage_w <= min_left + min_right) {
+        // Not 1: a split at its far end puts the divider on the
+        // window's edge, and a divider has a width of its own, so the
+        // last few pixels of it are drawn outside the window.
+        app.split_at = shut;
+        // And the panel is not drawn: three pixels of panel is not a
+        // panel, it is a heading drawn off the side of the window.
+        // The wish to have it open is kept, so it comes back when the
+        // window is wide enough for it again.
+        app.panel_fits = false;
         return;
     }
-    const lowest = min_left / width;
-    const highest = (width - min_right) / width;
-    app.split_at = std.math.clamp(app.split_at, lowest, highest);
+    app.panel_fits = true;
+    const low = min_left / stage_w;
+    const high = (stage_w - min_right) / stage_w;
+    app.split_at = @min(shut, if (low > high) high else std.math.clamp(app.split_at, low, high));
 }
 
 /// What the map can be grouped by, in the picker's order.
@@ -1551,4 +1770,87 @@ fn togglePin(app: *App) void {
         app.gpa.free(owned);
         return;
     };
+}
+
+/// Lays the map out again, keeping whatever was selected selected.
+///
+/// Every box index changes when the boxes do, so keeping the index
+/// would quietly select a different thing, which is worse than losing
+/// the selection outright.
+fn keepSelectionThrough(app: *App, comptime redo: fn (*App) void) void {
+    const node = if (app.selectedNode()) |n| n else null;
+    redo(app);
+    if (node) |n| {
+        if (app.placement) |*place| app.view.selected = place.boxOfNode(n);
+    }
+}
+
+fn relayoutOnly(app: *App) void {
+    app.relayout();
+}
+
+/// Which graph node is selected, by its index in the snapshot.
+fn selectedNode(app: *const App) ?usize {
+    const p = if (app.placement) |*it| it else return null;
+    const box = app.view.selected orelse return null;
+    if (box >= p.boxes.items.len) return null;
+    return p.boxes.items[box].node;
+}
+
+/// Puts the selected node back where the layout wanted it.
+fn putSelectedBack(app: *App) void {
+    const key = app.selectedKey() orelse return;
+    const m = if (app.layout_memory) |*it| it else return;
+    if (!m.moved.contains(key)) return;
+    m.unnudge(key);
+    app.keepSelectionThrough(relayoutOnly);
+}
+
+/// Whether the selected node has been dragged off its slot.
+pub fn selectedWasMoved(app: *const App) bool {
+    const key = app.selectedKey() orelse return false;
+    const m = if (app.layout_memory) |*it| it else return false;
+    return m.moved.contains(key);
+}
+
+/// Narrows a first launch to the containers.
+fn startOnContainers(app: *App, g: *const Graph) void {
+    // Only when nothing is already set: a saved view, or a filter
+    // typed before the engine answered, is what somebody asked for.
+    if (app.filter_query.items.len > 0) return;
+    for (g.nodes.items) |node| {
+        if (node.id.len == 0) continue;
+        if (!std.mem.eql(u8, node.kind, "container")) continue;
+        app.filter_query.appendSlice(app.gpa, "kind:container") catch {};
+        return;
+    }
+}
+
+/// Folds every project in a snapshot.
+fn foldEveryProject(app: *App, g: *const Graph) void {
+    for (g.nodes.items) |node| {
+        if (node.id.len == 0) continue;
+        const group = node.group orelse continue;
+        if (group.len == 0 or app.collapsed.contains(group)) continue;
+        const copy = app.gpa.dupe(u8, group) catch return;
+        app.collapsed.put(app.gpa, copy, {}) catch {
+            app.gpa.free(copy);
+            return;
+        };
+    }
+}
+
+/// Opens every project at once, for somebody who does want the wall.
+fn openEveryProject(app: *App) void {
+    var it = app.collapsed.keyIterator();
+    while (it.next()) |key| app.gpa.free(key.*);
+    app.collapsed.clearRetainingCapacity();
+    app.keepSelectionThrough(relayoutOnly);
+}
+
+/// Folds every project back up.
+fn foldAll(app: *App) void {
+    const g = app.snapshot() orelse return;
+    app.foldEveryProject(g);
+    app.keepSelectionThrough(relayoutOnly);
 }

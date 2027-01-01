@@ -23,12 +23,16 @@ pub const Name = enum {
     reconnect,
     refresh,
     toggle_panel,
+    toggle_rail,
+    fold_all,
+    open_all,
     toggle_view,
     toggle_problems,
     toggle_trace,
     save_view,
     rename_view,
     pin_selected,
+    put_back,
     open_palette,
     quit,
 };
@@ -39,6 +43,8 @@ pub const count = std.enums.values(Name).len;
 pub const Context = struct {
     engine_up: bool,
     panel_open: bool,
+    /// Whether the rail of controls is shown.
+    rail_open: bool = true,
     showing_table: bool = false,
     problems_only: bool = false,
     tracing: bool = false,
@@ -50,6 +56,8 @@ pub const Context = struct {
     view_open: bool = false,
     /// Whether the selected node is already pinned.
     pinned: bool = false,
+    /// Whether the selected node has been dragged off its slot.
+    moved: bool = false,
 };
 
 /// Fills `out` and returns it. The actions borrow nothing that does not
@@ -74,6 +82,19 @@ pub fn table(c: Context, out: *[count]zui.Action) []const zui.Action {
             .name = "panel.toggle",
             .label = if (c.panel_open) "Hide the detail panel" else "Show the detail panel",
             .shortcut = .{ .key = .b, .mods = .{ .ctrl = true } },
+        },
+        .{
+            .name = "rail.toggle",
+            .label = if (c.rail_open) "Hide the controls" else "Show the controls",
+            .shortcut = .{ .key = .j, .mods = .{ .ctrl = true } },
+        },
+        .{
+            .name = "groups.fold",
+            .label = "Fold every project",
+        },
+        .{
+            .name = "groups.open",
+            .label = "Open every project",
         },
         .{
             .name = "view.toggle",
@@ -111,6 +132,11 @@ pub fn table(c: Context, out: *[count]zui.Action) []const zui.Action {
             .label = if (c.pinned) "Unpin this" else "Pin this, so a filter keeps it",
             .shortcut = .{ .key = .p, .mods = .{ .ctrl = true, .shift = true } },
             .enabled = c.has_selection,
+        },
+        .{
+            .name = "node.put_back",
+            .label = "Put this back where it was laid out",
+            .enabled = c.moved,
         },
         .{
             .name = "palette.open",

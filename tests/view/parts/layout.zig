@@ -931,3 +931,96 @@ test "a grouping says what it is in a word, and no two say the same" {
     try testing.expect(subject.By.eql(.{ .label = "team" }, .{ .label = "team" }));
     try testing.expect(!subject.By.eql(.project, .context));
 }
+
+// ---------------------------------------------------------------------
+// Nodes moved by hand (#22 follow-up).
+
+test "a node stays where it was dragged, across a relist" {
+    const gpa = testing.allocator;
+    var g: Graph = .init(gpa);
+    defer g.deinit();
+    try add(&g, "container/c1", "container", "shop", "c1");
+    try add(&g, "container/c2", "container", "shop", "c2");
+
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+
+    var before = try subject.place(gpa, &g, &memory);
+    defer before.deinit(gpa);
+    const box = before.boxOfNode(g.by_id.get("c1").?).?;
+    const was_x = before.boxes.items[box].x;
+    const was_y = before.boxes.items[box].y;
+
+    const key = g.nodes.items[g.by_id.get("c1").?].layout_key;
+    _ = try memory.nudge(key, .{ 120, -40 });
+
+    var after = try subject.place(gpa, &g, &memory);
+    defer after.deinit(gpa);
+    const moved = after.boxOfNode(g.by_id.get("c1").?).?;
+    try testing.expectEqual(was_x + 120, after.boxes.items[moved].x);
+    try testing.expectEqual(was_y - 40, after.boxes.items[moved].y);
+
+    // And nothing else moved with it.
+    const other_before = before.boxes.items[before.boxOfNode(g.by_id.get("c2").?).?];
+    const other_after = after.boxes.items[after.boxOfNode(g.by_id.get("c2").?).?];
+    try testing.expectEqual(other_before.x, other_after.x);
+    try testing.expectEqual(other_before.y, other_after.y);
+}
+
+test "dragging twice carries on from the first drag" {
+    const gpa = testing.allocator;
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+
+    // A drag arrives as a delta, so the second has to add to the first
+    // rather than replace it; otherwise a node jumps back to its slot
+    // every time somebody picks it up again.
+    try testing.expectEqual([2]f32{ 10, 5 }, try memory.nudge("k", .{ 10, 5 }));
+    try testing.expectEqual([2]f32{ 16, 20 }, try memory.nudge("k", .{ 6, 15 }));
+    try testing.expectEqual(@as(?[2]f32, .{ 16, 20 }), memory.moved.get("k"));
+}
+
+test "a node put back goes back to its slot" {
+    const gpa = testing.allocator;
+    var g: Graph = .init(gpa);
+    defer g.deinit();
+    try add(&g, "container/c1", "container", "shop", "c1");
+
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var before = try subject.place(gpa, &g, &memory);
+    defer before.deinit(gpa);
+    const was = before.boxes.items[0];
+
+    const key = g.nodes.items[0].layout_key;
+    _ = try memory.nudge(key, .{ 300, 300 });
+    memory.unnudge(key);
+    // Putting back something that was never moved is not an error.
+    memory.unnudge("never moved");
+
+    var after = try subject.place(gpa, &g, &memory);
+    defer after.deinit(gpa);
+    try testing.expectEqual(was.x, after.boxes.items[0].x);
+    try testing.expectEqual(was.y, after.boxes.items[0].y);
+}
+
+test "a dragged node is still what the pointer finds there" {
+    const gpa = testing.allocator;
+    var g: Graph = .init(gpa);
+    defer g.deinit();
+    try add(&g, "container/c1", "container", "shop", "c1");
+
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    // The grid index is built from where the boxes ended up, so a box
+    // moved a long way has to still be hit where it is drawn. This is
+    // the thing that would silently break if the offset were applied
+    // at paint instead of at placement.
+    _ = try memory.nudge(g.nodes.items[0].layout_key, .{ 777, 555 });
+
+    var p = try subject.place(gpa, &g, &memory);
+    defer p.deinit(gpa);
+    const box = p.boxes.items[0];
+    try testing.expectEqual(@as(?usize, 0), p.hit(box.x + box.w / 2, box.y + box.h / 2));
+    try testing.expectEqual(@as(?usize, null), p.hit(box.x - 200, box.y));
+}

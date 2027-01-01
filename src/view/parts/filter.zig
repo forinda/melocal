@@ -342,17 +342,17 @@ pub fn describe(buf: []u8, m: *const Mask, q: *const Query) []const u8 {
     }
     if (m.problems_only and q.empty()) {
         if (m.shown == 0) {
-            return std.fmt.bufPrint(buf, "Problems only: nothing is wrong. All {d} nodes are faded.", .{m.total}) catch "Nothing is wrong.";
+            return std.fmt.bufPrint(buf, "Problems only: nothing is wrong. All {d} nodes are hidden.", .{m.total}) catch "Nothing is wrong.";
         }
-        return std.fmt.bufPrint(buf, "Problems only: {d} of {d} nodes shown, the rest faded.", .{ m.shown, m.total }) catch "Problems only.";
+        return std.fmt.bufPrint(buf, "Problems only: {d} of {d} nodes shown, the rest hidden.", .{ m.shown, m.total }) catch "Problems only.";
     }
     if (m.problems_only) {
-        return std.fmt.bufPrint(buf, "Problems only, filter \"{s}\": {d} of {d} nodes shown, the rest faded.", .{ q.text(), m.shown, m.total }) catch "Problems only.";
+        return std.fmt.bufPrint(buf, "Problems only, filter \"{s}\": {d} of {d} nodes shown, the rest hidden.", .{ q.text(), m.shown, m.total }) catch "Problems only.";
     }
     if (m.shown == 0) {
-        return std.fmt.bufPrint(buf, "Filter \"{s}\" matches nothing. All {d} nodes are faded.", .{ q.text(), m.total }) catch "Filter matches nothing.";
+        return std.fmt.bufPrint(buf, "Filter \"{s}\" matches nothing. All {d} nodes are hidden.", .{ q.text(), m.total }) catch "Filter matches nothing.";
     }
-    return std.fmt.bufPrint(buf, "Filter \"{s}\": {d} of {d} nodes shown, the rest faded.", .{ q.text(), m.shown, m.total }) catch "Filter on.";
+    return std.fmt.bufPrint(buf, "Filter \"{s}\": {d} of {d} nodes shown, the rest hidden.", .{ q.text(), m.shown, m.total }) catch "Filter on.";
 }
 
 fn eqIgnoringCase(a: []const u8, b: []const u8) bool {
@@ -544,4 +544,81 @@ pub fn choices(gpa: std.mem.Allocator, g: *const Graph) !Choices {
 
 fn lessAlphabetically(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;
+}
+
+// ---------------------------------------------------------------------
+// Focus: one thing and what is around it.
+
+/// The most hops a focus reaches.
+pub const max_hops = 3;
+
+/// Everything within `hops` links of `origin`, the origin included.
+///
+/// A map of a whole machine answers "what is here"; nobody asks that
+/// twice. The question people actually have is about one thing: what
+/// it needs, what needs it, what breaks if it goes. That is a handful
+/// of nodes, and a handful of nodes is something a reader can hold.
+///
+/// Undirected, because "what is around this" does not care which way
+/// an arrow points. Direction is what the trace is for.
+pub fn near(
+    gpa: std.mem.Allocator,
+    g: *const Graph,
+    origin: usize,
+    hops: usize,
+) !std.DynamicBitSetUnmanaged {
+    const n = g.nodes.items.len;
+    var seen = try std.DynamicBitSetUnmanaged.initEmpty(gpa, n);
+    errdefer seen.deinit(gpa);
+    if (origin >= n or g.nodes.items[origin].id.len == 0) return seen;
+    seen.set(origin);
+    if (hops == 0) return seen;
+
+    // One pass over the edges into adjacency, because walking the
+    // whole edge list once per hop is quadratic and this runs every
+    // time somebody moves the selection.
+    var both: std.AutoHashMapUnmanaged(u32, std.ArrayList(u32)) = .empty;
+    defer {
+        var it = both.valueIterator();
+        while (it.next()) |list| list.deinit(gpa);
+        both.deinit(gpa);
+    }
+    for (g.edges.items) |edge| {
+        const a = g.by_id.get(edge.from) orelse continue;
+        const b = g.by_id.get(edge.to) orelse continue;
+        try join(gpa, &both, @intCast(a), @intCast(b));
+        try join(gpa, &both, @intCast(b), @intCast(a));
+    }
+
+    var front: std.ArrayList(u32) = .empty;
+    defer front.deinit(gpa);
+    var next: std.ArrayList(u32) = .empty;
+    defer next.deinit(gpa);
+    try front.append(gpa, @intCast(origin));
+
+    var left = @min(hops, max_hops);
+    while (left > 0 and front.items.len > 0) : (left -= 1) {
+        next.clearRetainingCapacity();
+        for (front.items) |at| {
+            const list = both.get(at) orelse continue;
+            for (list.items) |to| {
+                if (seen.isSet(to)) continue;
+                seen.set(to);
+                try next.append(gpa, to);
+            }
+        }
+        std.mem.swap(std.ArrayList(u32), &front, &next);
+    }
+    return seen;
+}
+
+fn join(
+    gpa: std.mem.Allocator,
+    map: *std.AutoHashMapUnmanaged(u32, std.ArrayList(u32)),
+    a: u32,
+    b: u32,
+) !void {
+    const slot = try map.getOrPut(gpa, a);
+    if (!slot.found_existing) slot.value_ptr.* = .empty;
+    try slot.value_ptr.append(gpa, b);
 }

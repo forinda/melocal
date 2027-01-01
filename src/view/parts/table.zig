@@ -62,13 +62,19 @@ pub const Column = enum {
 /// links panel open, or the last two are off the right edge and
 /// somebody has to scroll sideways to find out what is wrong. These
 /// add up to less than that width; they are draggable from there.
+/// A fixed column is fixed: it does not give anything back when the
+/// table is squeezed, so the four of them plus the two that grow
+/// decide the narrowest table there can be. With a rail of controls
+/// taking a quarter of the window before the table sees any of it,
+/// the old widths added up to more than the window had and the last
+/// column was drawn past the table's own edge.
 pub const columns: []const zui.widgets.Column = &.{
-    .{ .label = "Kind", .width = .{ .fixed = 92 }, .min = 60 },
-    .{ .label = "Name", .width = .{ .grow = 2 }, .min = 120 },
-    .{ .label = "Project", .width = .{ .fixed = 104 }, .min = 60 },
-    .{ .label = "Status", .width = .{ .fixed = 76 }, .min = 60 },
-    .{ .label = "Why", .width = .{ .grow = 1 }, .min = 80 },
-    .{ .label = "Links", .width = .{ .fixed = 52 }, .min = 44 },
+    .{ .label = "Kind", .width = .{ .fixed = 56 }, .min = 48 },
+    .{ .label = "Name", .width = .{ .grow = 2 }, .min = 80 },
+    .{ .label = "Project", .width = .{ .fixed = 64 }, .min = 48 },
+    .{ .label = "Status", .width = .{ .fixed = 52 }, .min = 48 },
+    .{ .label = "Why", .width = .{ .grow = 1 }, .min = 56 },
+    .{ .label = "Links", .width = .{ .fixed = 40 }, .min = 36 },
 };
 
 /// One row's worth, gathered once so sorting and drawing agree.

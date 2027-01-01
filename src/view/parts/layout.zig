@@ -126,6 +126,14 @@ pub const Memory = struct {
     widest: std.StringHashMapUnmanaged(u32) = .empty,
     /// Per area, the most rows it has ever needed, for the same reason.
     tallest: std.StringHashMapUnmanaged(u32) = .empty,
+    /// How far a node has been dragged from its slot, by layout key.
+    ///
+    /// Kept here with the slots, and for the same reason: a machine
+    /// that relists every few seconds would otherwise snap a node back
+    /// the moment somebody let go of it. The offset is in document
+    /// units and is applied when the box is placed, before the grid
+    /// index is built, so what is under the pointer stays correct.
+    moved: std.StringHashMapUnmanaged([2]f32) = .empty,
 
     pub fn init(gpa: std.mem.Allocator) Memory {
         return .{ .gpa = gpa };
@@ -140,6 +148,7 @@ pub const Memory = struct {
         m.slots.deinit(m.gpa);
         freeKeys(&m.widest, m.gpa);
         freeKeys(&m.tallest, m.gpa);
+        freeKeys(&m.moved, m.gpa);
         m.* = undefined;
     }
 
@@ -177,6 +186,30 @@ pub const Memory = struct {
             .layer = slot.layer,
             .index = slot.index,
         });
+    }
+
+    /// Moves a node by `by`, on top of wherever it has been moved to
+    /// already, and says where it ended up.
+    ///
+    /// Adding rather than setting, because a drag arrives as a delta
+    /// and somebody dragging a node twice means the second drag to
+    /// carry on from the first.
+    pub fn nudge(m: *Memory, key: []const u8, by: [2]f32) ![2]f32 {
+        if (m.moved.getPtr(key)) |held| {
+            held[0] += by[0];
+            held[1] += by[1];
+            return held.*;
+        }
+        if (m.moved.count() >= max_remembered) return by;
+        const copy = try m.gpa.dupe(u8, key);
+        errdefer m.gpa.free(copy);
+        try m.moved.put(m.gpa, copy, by);
+        return by;
+    }
+
+    /// Puts a node back where the layout wanted it.
+    pub fn unnudge(m: *Memory, key: []const u8) void {
+        if (m.moved.fetchRemove(key)) |gone| m.gpa.free(gone.key);
     }
 
     fn raise(map: *std.StringHashMapUnmanaged(u32), gpa: std.mem.Allocator, key: []const u8, value: u32) !u32 {
@@ -587,8 +620,19 @@ pub fn placeSome(gpa: std.mem.Allocator, g: *const Graph, memory: *Memory, colla
         // A collapsed group's one node sits at the group's corner,
         // where the eye already is, rather than wherever its first
         // member happened to be slotted.
-        const at_x = if (collapse_group) area.x + group_pad else area.x + group_pad + dx;
-        const at_y = if (collapse_group) area.y + group_pad else area.y + group_pad + dy;
+        var at_x = if (collapse_group) area.x + group_pad else area.x + group_pad + dx;
+        var at_y = if (collapse_group) area.y + group_pad else area.y + group_pad + dy;
+
+        // Where somebody put it, if they put it anywhere. A folded
+        // group is left alone: the box is the group, not the node whose
+        // key this is, and moving it would move something else when the
+        // group was opened again.
+        if (!collapse_group) {
+            if (memory.moved.get(item.key)) |shift| {
+                at_x += shift[0];
+                at_y += shift[1];
+            }
+        }
 
         p.of_node.items[item.node] = @intCast(p.boxes.items.len);
         try p.boxes.append(gpa, .{

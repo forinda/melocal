@@ -93,6 +93,21 @@ pub const View = struct {
     selected: ?usize = null,
     /// A press being held, for panning by drag.
     panning: bool = false,
+    /// The box being dragged, while one is, and how far it has come so
+    /// far in document units.
+    ///
+    /// Held here rather than written straight into the layout because
+    /// laying the map out again frees the placement this frame is still
+    /// reading from. The move is committed when the pointer is let go.
+    dragging: ?usize = null,
+    drag: [2]f32 = .{ 0, 0 },
+    /// Set when a drag ended, for the app to lay the map out again at
+    /// the start of the next frame.
+    dropped: bool = false,
+    /// Set when the filter changed, so the next frame frames what is
+    /// left. The app cannot do it itself: framing needs the map's own
+    /// rectangle, which only exists once the screen is laid out.
+    refit: bool = false,
     last: Point = .{ .x = 0, .y = 0 },
     /// Set once, so a map is framed the first time it is drawn rather
     /// than starting at an arbitrary corner.
@@ -106,6 +121,25 @@ pub const View = struct {
     }
 
     /// Puts the whole graph in view, with a margin.
+    /// Frames what a filter has left, rather than the whole machine.
+    ///
+    /// Narrowing 421 nodes to 17 and leaving the view where it was
+    /// shows 17 nodes the size they were in a crowd, which is to say
+    /// too small to read. What somebody has asked to see is what the
+    /// window should be full of.
+    pub fn fitTo(v: *View, p: *const Placement, shown: Rect, rect: Rect, scale: f32) void {
+        if (shown.w <= 0 or shown.h <= 0) return v.fit(p, rect, scale);
+        const w = rect.w / scale;
+        const h = rect.h / scale;
+        const margin = 24;
+        const fit_x = (w - 2 * margin) / shown.w;
+        const fit_y = (h - 2 * margin) / shown.h;
+        v.zoom = std.math.clamp(@min(fit_x, fit_y), min_zoom, max_zoom);
+        v.pan[0] = w / 2 - (shown.x + shown.w / 2) * v.zoom;
+        v.pan[1] = h / 2 - (shown.y + shown.h / 2) * v.zoom;
+        v.framed = true;
+    }
+
     pub fn fit(v: *View, p: *const Placement, rect: Rect, scale: f32) void {
         if (p.bounds.w <= 0 or p.bounds.h <= 0) {
             v.* = .{ .framed = true, .selected = v.selected };
@@ -175,6 +209,21 @@ pub fn toDoc(v: *const View, rect: Rect, scale: f32, p: Point) [2]f32 {
         ((p.x - rect.x) / scale - v.pan[0]) / v.zoom,
         ((p.y - rect.y) / scale - v.pan[1]) / v.zoom,
     };
+}
+
+/// A box where it is being drawn right now: its own place, unless it
+/// is the one under a drag, in which case it is where the pointer has
+/// taken it. One box at a time, so this is a compare and not a lookup.
+pub fn shifted(v: *const View, n: usize, box: Box) Box {
+    if (v.dragging) |d| {
+        if (d == n) {
+            var out = box;
+            out.x += v.drag[0];
+            out.y += v.drag[1];
+            return out;
+        }
+    }
+    return box;
 }
 
 /// The centre of a box, in pixels: where an edge is drawn from.
@@ -310,6 +359,137 @@ fn endIsBad(g: *const Graph, id: []const u8) bool {
     return g.nodes.items[node].status.isBad();
 }
 
+/// The points an edge is drawn through.
+///
+/// Centre-to-centre straight lines are what made the map a cobweb:
+/// every line crossed every box at its own angle, so a hundred links
+/// were a hundred diagonals over each other with nothing to follow. A
+/// link leaves a box by its side now and curves into the side of the
+/// other, the way a patch cable hangs between two sockets. Two links
+/// going the same way curve the same way and read as a pair; a link
+/// going somewhere else peels off visibly.
+///
+/// zui's draw list has no curve, so a curve is a run of short lines.
+/// That costs more commands than one line did, and a map is worth
+/// more than the commands.
+pub const Route = struct {
+    points: [max_points]zui.DrawList.Point,
+    count: usize,
+
+    pub const max_points = 16;
+
+    pub fn segments(r: *const Route) usize {
+        return r.count - 1;
+    }
+};
+
+fn corner(x: f32, y: f32) zui.DrawList.Point {
+    return .{ .x = x, .y = y };
+}
+
+/// How many straight pieces a curve is cut into.
+///
+/// By length, so a short hop is three lines and a long sweep is as
+/// smooth as the draw list can make it. A curve drawn with as many
+/// pieces as a long one would be wasted on a link between neighbours.
+fn piecesFor(len: f32) usize {
+    if (len < 40) return 2;
+    if (len < 120) return 5;
+    if (len < 320) return 9;
+    return Route.max_points - 1;
+}
+
+/// Where an edge leaves a box and where it arrives, and the curve in
+/// between.
+pub fn route(v: *const View, rect: Rect, scale: f32, a: Box, b: Box) Route {
+    const ra = toScreen(v, rect, scale, a);
+    const rb = toScreen(v, rect, scale, b);
+    const acy = @round(ra.y + ra.h / 2);
+    const bcy = @round(rb.y + rb.h / 2);
+    const acx = @round(ra.x + ra.w / 2);
+    const bcx = @round(rb.x + rb.w / 2);
+
+    // Where the two ends sit decides which sides the cable leaves by,
+    // and a handle pushed straight out of that side is what makes the
+    // curve leave the box square instead of at whatever angle the
+    // other end happens to be at.
+    var p0: zui.DrawList.Point = undefined;
+    var p3: zui.DrawList.Point = undefined;
+    var out: [2]f32 = undefined;
+    var in: [2]f32 = undefined;
+
+    if (rb.x >= ra.x + ra.w) {
+        // Side by side, the usual case: the layout puts a port left of
+        // its container and an image right of it.
+        p0 = corner(ra.x + ra.w, acy);
+        p3 = corner(rb.x, bcy);
+        out = .{ 1, 0 };
+        in = .{ -1, 0 };
+    } else if (ra.x >= rb.x + rb.w) {
+        p0 = corner(ra.x, acy);
+        p3 = corner(rb.x + rb.w, bcy);
+        out = .{ -1, 0 };
+        in = .{ 1, 0 };
+    } else if (rb.y >= ra.y + ra.h) {
+        // One above the other, which happens inside a layer and
+        // between two projects.
+        p0 = corner(acx, ra.y + ra.h);
+        p3 = corner(bcx, rb.y);
+        out = .{ 0, 1 };
+        in = .{ 0, -1 };
+    } else if (ra.y >= rb.y + rb.h) {
+        p0 = corner(acx, ra.y);
+        p3 = corner(bcx, rb.y + rb.h);
+        out = .{ 0, -1 };
+        in = .{ 0, 1 };
+    } else {
+        // Overlapping, which only happens to a node dragged on top of
+        // another: a straight line between the centres says so plainly.
+        return .{ .count = 2, .points = blk: {
+            var pts: [Route.max_points]zui.DrawList.Point = @splat(corner(bcx, bcy));
+            pts[0] = corner(acx, acy);
+            break :blk pts;
+        } };
+    }
+
+    const dx = p3.x - p0.x;
+    const dy = p3.y - p0.y;
+    const len = @sqrt(dx * dx + dy * dy);
+    // Two thirds of the way out, capped: an unbounded handle on a link
+    // across the whole map swings the curve out past everything else,
+    // which is a worse hairball than the one this replaced.
+    const reach = @min(len * 0.6, 220 * scale * v.zoom + 20 * scale);
+    const c1 = corner(p0.x + out[0] * reach, p0.y + out[1] * reach);
+    const c2 = corner(p3.x + in[0] * reach, p3.y + in[1] * reach);
+
+    const pieces = piecesFor(len);
+    var r: Route = .{ .count = pieces + 1, .points = @splat(p3) };
+    for (0..pieces + 1) |k| {
+        const t = @as(f32, @floatFromInt(k)) / @as(f32, @floatFromInt(pieces));
+        r.points[k] = bezier(p0, c1, c2, p3, t);
+    }
+    return r;
+}
+
+/// One point on a cubic curve.
+fn bezier(
+    p0: zui.DrawList.Point,
+    c1: zui.DrawList.Point,
+    c2: zui.DrawList.Point,
+    p3: zui.DrawList.Point,
+    t: f32,
+) zui.DrawList.Point {
+    const u = 1 - t;
+    const a = u * u * u;
+    const b = 3 * u * u * t;
+    const c = 3 * u * t * t;
+    const d = t * t * t;
+    return .{
+        .x = a * p0.x + b * c1.x + c * c2.x + d * p3.x,
+        .y = a * p0.y + b * c1.y + c * c2.y + d * p3.y,
+    };
+}
+
 /// The furthest a pointer may be from a line and still be on it, in
 /// pixels: a line one pixel wide is impossible to hit exactly.
 pub const line_grab = 6;
@@ -327,9 +507,11 @@ pub fn linkAt(g: *const Graph, p: *const Placement, v: *const View, rect: Rect, 
         const b = g.by_id.get(edge.to) orelse continue;
         const ba = p.boxOfNode(a) orelse continue;
         const bb = p.boxOfNode(b) orelse continue;
-        const from = centre(v, rect, scale, p.boxes.items[ba]);
-        const to = centre(v, rect, scale, p.boxes.items[bb]);
-        const d = distanceToSegment(at, from, to);
+        const r = route(v, rect, scale, shifted(v, ba, p.boxes.items[ba]), shifted(v, bb, p.boxes.items[bb]));
+        var d: f32 = std.math.floatMax(f32);
+        for (0..r.segments()) |k| {
+            d = @min(d, distanceToSegment(at, r.points[k], r.points[k + 1]));
+        }
         if (d < best_d) {
             best_d = d;
             best = n;
@@ -429,8 +611,14 @@ fn input(
 ) !void {
     const v = &app.view;
 
-    // Framed once, so a map arrives in view instead of at a corner.
-    if (!v.framed) v.fit(p, rect, f.scale);
+    // Framed once, so a map arrives in view instead of at a corner,
+    // and again whenever a filter changes what there is to see.
+    if (!v.framed) {
+        v.fit(p, rect, f.scale);
+    } else if (v.refit) {
+        v.refit = false;
+        v.fitTo(p, shownBounds(app, g, p), rect, f.scale);
+    }
 
     // Zoom about the pointer: what is under it must stay under it, which
     // is the difference between a canvas that feels attached to the
@@ -455,7 +643,12 @@ fn input(
         const at = toDoc(v, rect, f.scale, i.pressed_at);
         if (p.hit(at[0], at[1])) |box| {
             v.selected = box;
-            v.panning = true;
+            // A press on a node moves that node. Panning from a node
+            // as well would mean a map where nothing can be put where
+            // somebody wants it, and there is empty space everywhere
+            // to pan from.
+            v.dragging = box;
+            v.drag = .{ 0, 0 };
             v.last = i.pressed_at;
         } else if (titleAt(p, v, rect, f.scale, i.pressed_at)) |name| {
             v.askToggle(name);
@@ -472,6 +665,30 @@ fn input(
             v.last = pt;
         }
         if (!i.active) v.panning = false;
+    }
+
+    // Dragging a node. The pointer moves in pixels and the map is in
+    // document units, so the zoom divides: a node has to stay under
+    // the pointer at every zoom or the drag feels broken.
+    if (v.dragging) |box| {
+        if (f.pointer) |pt| {
+            v.drag[0] += (pt.x - v.last.x) / f.scale / v.zoom;
+            v.drag[1] += (pt.y - v.last.y) / f.scale / v.zoom;
+            v.last = pt;
+        }
+        if (!i.active) {
+            if (box < p.boxes.items.len and (v.drag[0] != 0 or v.drag[1] != 0)) {
+                const node = p.boxes.items[box].node;
+                if (node < g.nodes.items.len) {
+                    if (app.layout_memory) |*m| {
+                        _ = m.nudge(g.nodes.items[node].layout_key, v.drag) catch {};
+                        v.dropped = true;
+                    }
+                }
+            }
+            v.dragging = null;
+            v.drag = .{ 0, 0 };
+        }
     }
 
     // What the pointer is over, for the hover outline.
@@ -606,8 +823,36 @@ fn paint(
     maybe_p: ?*const Placement,
 ) !void {
     const v = &app.view;
-    const ground: zui.Color = if (f.theme.scheme == .dark) .hex(0x1b1b1b) else .hex(0xeeeeee);
+    // Its own surface, a shade off the window, with a line round it.
+    // Without the line the map and the rail beside it are one flat
+    // field and nothing says where the canvas begins, which matters
+    // more now that the canvas is most of the window.
+    const ground: zui.Color = if (f.theme.scheme == .dark) .hex(0x17171a) else .hex(0xf2f2f4);
     try f.draw(.{ .rect = .{ .bounds = rect, .color = ground } });
+
+    // A grid of dots, the way a canvas anybody has used says "this is
+    // a canvas you can move things on". It also does the work a plain
+    // dark rectangle cannot: while panning or dragging, the dots are
+    // the only thing that shows the map is moving under the pointer
+    // rather than the nodes moving on a still background.
+    try dots(f, v, rect);
+    try f.draw(.{ .border = .{
+        .bounds = rect,
+        .color = f.theme.colors.border,
+        .width = @max(1, @round(f.scale)),
+        .radius = .all(0),
+    } });
+
+    // Everything after this is clipped to the map's own rectangle.
+    //
+    // The boxes were culled one by one, which skips a box that is
+    // wholly outside and draws a straddling one over whatever is
+    // beside the map; the links were never culled at all. That was
+    // invisible only because the view was always framed round the
+    // whole graph, so nothing reached the edge. Framing on a filter
+    // put half a project across the Links panel immediately.
+    try f.draw(.{ .push_clip = rect });
+    defer f.draw(.pop_clip) catch {};
 
     const g = maybe_g orelse return try describe(f, id, rect, "Nothing read from the engine yet.");
     const p = maybe_p orelse return try describe(f, id, rect, "Nothing read from the engine yet.");
@@ -664,31 +909,43 @@ fn paint(
     for (g.edges.items, 0..) |edge, n| {
         const a = boxOfId(p, g, edge.from) orelse continue;
         const b = boxOfId(p, g, edge.to) orelse continue;
-        const from = centre(v, rect, f.scale, p.boxes.items[a]);
-        const to = centre(v, rect, f.scale, p.boxes.items[b]);
+        const box_a = shifted(v, a, p.boxes.items[a]);
+        const box_b = shifted(v, b, p.boxes.items[b]);
         const line = lineLook(g, edge, f);
         const hot = v.hovered_link == n;
         const width = if (hot) line.width * 2 else line.width;
         // A link fades with the things it joins: a bright line between
         // two faded boxes reads as a link to somewhere that matters,
         // which is the opposite of what it means here.
-        const joins_a_match = app.filter_mask.holds(p.boxes.items[a].node) or
+        // Both ends, not either. A node that is not on the map has no
+        // links on the map: drawn with one end hidden, a link runs off
+        // to a box that is not there, which says a container is
+        // attached to something and refuses to say what.
+        const both_shown = app.filter_mask.holds(p.boxes.items[a].node) and
             app.filter_mask.holds(p.boxes.items[b].node);
-        const line_color = if (joins_a_match) line.color else dim(f, line.color, faded);
+        if (app.filter_mask.filtering and !both_shown) continue;
+        const line_color = line.color;
 
         // Solid when the engine says so, dashed when melocal worked it
         // out. The difference has to be visible without reading the
         // colour, because a guess being mistaken for a fact is the
         // worst thing this map can do.
-        if (line.dashed) {
-            try dashedLine(f, from, to, width, line_color, f.scale);
-        } else {
-            try f.draw(.{ .line = .{ .from = from, .to = to, .width = width, .color = line_color } });
+        const r = route(v, rect, f.scale, box_a, box_b);
+        for (0..r.segments()) |k| {
+            const from = r.points[k];
+            const to = r.points[k + 1];
+            if (from.x == to.x and from.y == to.y) continue;
+            if (line.dashed) {
+                try dashedLine(f, from, to, width, line_color, f.scale);
+            } else {
+                try f.draw(.{ .line = .{ .from = from, .to = to, .width = width, .color = line_color } });
+            }
         }
     }
 
     const t = @max(1, @round(2 * f.scale));
-    for (p.boxes.items, 0..) |box, n| {
+    for (p.boxes.items, 0..) |raw_box, n| {
+        const box = shifted(v, n, raw_box);
         const r = toScreen(v, rect, f.scale, box);
         // Off-screen boxes are skipped: a software renderer should not
         // be asked to clip a thousand rectangles it cannot show.
@@ -703,7 +960,14 @@ fn paint(
         // place, its size and its shape, and loses its colour. The
         // layout does not hear about the filter at all, which is what
         // keeps the map still while somebody types.
+        // Not drawn at all while a filter is on, rather than faded.
+        //
+        // Fading kept the shape of the machine behind what somebody
+        // asked for, which sounded like context and was in fact three
+        // hundred and seventy-five more boxes on the screen. Nobody
+        // reads a faded box; everybody has to look past it.
         const lit = app.filter_mask.holds(box.node);
+        if (app.filter_mask.filtering and !lit) continue;
         const tone: f32 = if (lit) 1 else faded;
         const look_color = if (lit) look.color(f.theme) else dim(f, look.color(f.theme), tone);
         const radius = @max(2, 4 * f.scale);
@@ -730,11 +994,6 @@ fn paint(
             } });
         }
 
-        // Text is most of what a frame costs here, so none of it is
-        // drawn at a size it could not be read at: a name needs room
-        // for a line, and the second line needs room for two. Zoomed
-        // out the map is shapes and links, which is what it is for at
-        // that distance anyway.
         // The glyph goes in before the name, and is culled last of the
         // three: when a box is too small for words it is the only thing
         // besides the border still saying what state this is in.
@@ -750,15 +1009,34 @@ fn paint(
             text_right -= side;
         }
 
+        // The kind, as a picture, on the left of the box.
+        //
+        // What something *is* reads faster as a shape than as a word,
+        // and the words are long: "compose_service" and "volume" take
+        // the same room as the name beside them. The name stays; this
+        // only has to say which of five things somebody is looking at
+        // before they read it.
+        var text_left = r.x + 6 * f.scale;
+        if (r.h > name_floor * f.scale and r.w > 52 * f.scale) {
+            const side = @min(r.h - 8 * f.scale, 16 * f.scale);
+            try zui.widgets.icon(f, .{
+                .x = r.x + 6 * f.scale,
+                .y = r.y + (r.h - side) / 2,
+                .w = side,
+                .h = side,
+            }, iconFor(node.kind), .{ .color = look_color, .weight = 1.6 });
+            text_left += side + 5 * f.scale;
+        }
+
         // Text is most of what a frame costs here, so none of it is
         // drawn at a size it could not be read at: a name needs room
         // for a line, and the second line needs room for two. Zoomed
         // out the map is shapes and links, which is what it is for at
         // that distance anyway.
-        const text_w = text_right - (r.x + 6 * f.scale);
+        const text_w = text_right - text_left;
         if (r.h > name_floor * f.scale and text_w > 0) {
             try zui.widgets.labelDraw(f, .{
-                .x = r.x + 6 * f.scale,
+                .x = text_left,
                 .y = r.y + 4 * f.scale,
                 .w = text_w,
                 .h = @min(r.h, name_floor * f.scale),
@@ -1033,4 +1311,121 @@ pub fn titleAt(p: *const Placement, v: *const View, rect: Rect, scale: f32, at: 
         if (at.x >= r.x and at.x < r.x + r.w and at.y >= r.y and at.y < r.y + r.h) return group.name;
     }
     return null;
+}
+
+/// A rectangle round everything the filter has left, and round what
+/// those things are joined to.
+///
+/// The matches alone are the wrong frame. Narrowing to a project's
+/// containers and framing only those puts every link it has pointing
+/// off the edge of the window, which says a container is connected to
+/// something without showing what. The far end of a drawn link is
+/// part of the answer, so it is part of the picture.
+fn shownBounds(app: *const App, g: *const Graph, p: *const Placement) Rect {
+    if (!app.filter_mask.filtering or app.filter_mask.shown == 0) return .{ .x = 0, .y = 0, .w = 0, .h = 0 };
+
+    var box_in: Bounds = .{};
+    for (p.boxes.items) |box| {
+        if (app.filter_mask.holds(box.node)) box_in.take(box);
+    }
+    // And the far end of every link that is drawn, which is every link
+    // with one end in what matched.
+    for (g.edges.items) |edge| {
+        const a = boxOfId(p, g, edge.from) orelse continue;
+        const b = boxOfId(p, g, edge.to) orelse continue;
+        if (!app.filter_mask.holds(p.boxes.items[a].node)) continue;
+        if (!app.filter_mask.holds(p.boxes.items[b].node)) continue;
+        box_in.take(p.boxes.items[a]);
+        box_in.take(p.boxes.items[b]);
+    }
+    return box_in.rect();
+}
+
+/// A rectangle grown to hold whatever is put in it.
+const Bounds = struct {
+    min_x: f32 = std.math.floatMax(f32),
+    min_y: f32 = std.math.floatMax(f32),
+    max_x: f32 = -std.math.floatMax(f32),
+    max_y: f32 = -std.math.floatMax(f32),
+    any: bool = false,
+
+    fn take(b: *Bounds, box: Box) void {
+        b.any = true;
+        b.min_x = @min(b.min_x, box.x);
+        b.min_y = @min(b.min_y, box.y);
+        b.max_x = @max(b.max_x, box.x + box.w);
+        b.max_y = @max(b.max_y, box.y + box.h);
+    }
+
+    fn rect(b: Bounds) Rect {
+        if (!b.any) return .{ .x = 0, .y = 0, .w = 0, .h = 0 };
+        return .{ .x = b.min_x, .y = b.min_y, .w = b.max_x - b.min_x, .h = b.max_y - b.min_y };
+    }
+};
+
+/// How far apart the dots are, in document units.
+const dot_gap = 32;
+
+/// The grid of dots under everything.
+///
+/// Drawn in document space so it moves and scales with the map, and
+/// dropped entirely once the dots would be closer together than a few
+/// pixels: at that point they are not a grid, they are a texture, and
+/// a software renderer is being asked to fill the window one rectangle
+/// at a time to make it.
+fn dots(f: *zui.Ui.Frame, v: *const View, rect: Rect) !void {
+    // The spacing doubles until the dots are far enough apart to be
+    // dots. Zoomed out to fit four hundred nodes the grid is a tenth
+    // of its size, and a fixed spacing would either vanish there or
+    // be a solid fill. Doubling keeps the grid lined up with itself:
+    // every coarser grid is a subset of the fine one, so the dots do
+    // not shuffle sideways as somebody zooms.
+    var gap: f32 = dot_gap;
+    var step = gap * v.zoom * f.scale;
+    while (step > 0 and step < 14 and gap < 1 << 14) {
+        gap *= 2;
+        step = gap * v.zoom * f.scale;
+    }
+    if (step < 14 or step > 4000) return;
+
+    const colors = f.theme.colors;
+    const ink = zui.Color.mix(colors.background, colors.text_muted, if (f.theme.scheme == .dark) 0.22 else 0.3);
+    const size = @max(1, @round(f.scale));
+
+    // The first dot at or after the left edge. The grid is pinned to
+    // the document's origin, not the window's, so it does not crawl
+    // when the map is panned.
+    const origin_x = rect.x + v.pan[0] * f.scale;
+    const origin_y = rect.y + v.pan[1] * f.scale;
+    var x = origin_x + @floor((rect.x - origin_x) / step) * step;
+    while (x < rect.x + rect.w) : (x += step) {
+        if (x < rect.x) continue;
+        var y = origin_y + @floor((rect.y - origin_y) / step) * step;
+        while (y < rect.y + rect.h) : (y += step) {
+            if (y < rect.y) continue;
+            try f.draw(.{ .rect = .{
+                .bounds = .{ .x = @round(x), .y = @round(y), .w = size, .h = size },
+                .color = ink,
+            } });
+        }
+    }
+}
+
+/// The picture for a kind of thing.
+///
+/// Lucide's own names, which happen to line up: a container is a
+/// container, a volume is a drive, an image is the layers it is made
+/// of. A kind with no picture of its own gets a plain box rather than
+/// nothing, because a box missing its icon reads as a box that failed
+/// to draw.
+fn iconFor(kind: []const u8) zui.Icon {
+    const lucide = zui.icons.lucide;
+    const eql = std.mem.eql;
+    if (eql(u8, kind, "container") or eql(u8, kind, "compose_service")) return lucide.container;
+    if (eql(u8, kind, "volume") or eql(u8, kind, "bind")) return lucide.hard_drive;
+    if (eql(u8, kind, "image")) return lucide.layers;
+    if (eql(u8, kind, "network")) return lucide.network;
+    if (eql(u8, kind, "port")) return lucide.plug;
+    if (eql(u8, kind, "project") or eql(u8, kind, "compose_project")) return lucide.folder_git_2;
+    return lucide.box;
 }

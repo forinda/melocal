@@ -345,7 +345,12 @@ test "the shell has a canvas, a panel that can be hidden, and a status bar" {
     // The divider between the canvas and the panel is a real window
     // splitter, which is what makes it draggable and movable by keyboard
     // without any of that being written here.
-    _ = try zui.testing.Finder.of(&ui).one(.{ .role = .separator });
+    // More than one now: the rail of controls rules its groups off
+    // from each other, and each of those rules is a separator too.
+    // What this is checking is that the draggable divider is there.
+    const bars = try zui.testing.Finder.of(&ui).all(gpa, .{ .role = .separator });
+    defer gpa.free(bars);
+    try testing.expect(bars.len >= 1);
     _ = try zui.testing.Finder.of(&ui).one(.{ .label = "Links" });
     _ = try zui.testing.Finder.of(&ui).one(.{ .role = .status });
 
@@ -354,7 +359,8 @@ test "the shell has a canvas, a panel that can be hidden, and a status bar" {
     app.panel_open = false;
     try ui.run(testing.io, &w, &app, build);
     try testing.expectError(error.NoNode, zui.testing.Finder.of(&ui).one(.{ .label = "Links" }));
-    try testing.expectError(error.NoNode, zui.testing.Finder.of(&ui).one(.{ .role = .separator }));
+    // The rail's own rules stay, so this cannot ask for no separators
+    // at all any more. What it is checking is that the panel went.
     _ = try zui.testing.Finder.of(&ui).one(.{ .role = .status });
     _ = try zui.testing.Finder.of(&ui).one(.{ .label = "melocal" });
 }
@@ -435,7 +441,9 @@ test "every part of the shell can be reached by keyboard" {
     try audit.expectAccessible(.{});
 
     _ = try zui.testing.Finder.of(&ui).one(.{ .role = .button, .label = "Try again" });
-    _ = try zui.testing.Finder.of(&ui).one(.{ .role = .separator });
+    const bars = try zui.testing.Finder.of(&ui).all(gpa, .{ .role = .separator });
+    defer gpa.free(bars);
+    try testing.expect(bars.len >= 1);
 }
 
 test "a shortcut runs its command" {
