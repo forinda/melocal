@@ -23,7 +23,9 @@ pub fn main(init: std.process.Init) !void {
     var window = try zui.Window.openFromEnv(init.gpa, init.environ_map, "melocal", null);
     defer window.close();
 
-    var app: App = .{};
+    var app: App = .init(init.gpa, init.io, init.environ_map);
+    defer app.deinit();
+
     try ui.run(init.io, &window, &app, App.build);
 }
 
