@@ -1,0 +1,104 @@
+[
+ {
+  "Name": "none",
+  "Id": "2a141abd3ce180af036a99096601c8685a66314dd8bf1ce63ec4bca5c208a9b2",
+  "Created": "2027-01-01T15:30:19.659117364+03:00",
+  "Scope": "local",
+  "Driver": "null",
+  "EnableIPv4": true,
+  "EnableIPv6": false,
+  "IPAM": {
+   "Driver": "default",
+   "Options": null,
+   "Config": null
+  },
+  "Internal": false,
+  "Attachable": false,
+  "Ingress": false,
+  "ConfigFrom": {
+   "Network": ""
+  },
+  "ConfigOnly": false,
+  "Options": {},
+  "Labels": {}
+ },
+ {
+  "Name": "host",
+  "Id": "69ec391e4d8b33b6f1c469c13483af235683594e14ac4104cca7b0703389e4d5",
+  "Created": "2027-01-01T15:30:19.659757044+03:00",
+  "Scope": "local",
+  "Driver": "host",
+  "EnableIPv4": true,
+  "EnableIPv6": false,
+  "IPAM": {
+   "Driver": "default",
+   "Options": null,
+   "Config": null
+  },
+  "Internal": false,
+  "Attachable": false,
+  "Ingress": false,
+  "ConfigFrom": {
+   "Network": ""
+  },
+  "ConfigOnly": false,
+  "Options": {},
+  "Labels": {}
+ },
+ {
+  "Name": "front",
+  "Id": "1a9161c29fdbce70fe4d1554e94cd4dbbde74cee0c195c048589b58bcf8135fb",
+  "Created": "2027-01-01T15:30:19.835208711+03:00",
+  "Scope": "local",
+  "Driver": "bridge",
+  "EnableIPv4": true,
+  "EnableIPv6": false,
+  "IPAM": {
+   "Driver": "default",
+   "Options": {},
+   "Config": [
+    {
+     "Subnet": "172.17.0.0/16",
+     "Gateway": "172.17.0.1"
+    }
+   ]
+  },
+  "Internal": false,
+  "Attachable": false,
+  "Ingress": false,
+  "ConfigFrom": {
+   "Network": ""
+  },
+  "ConfigOnly": false,
+  "Options": {},
+  "Labels": {}
+ },
+ {
+  "Name": "back",
+  "Id": "2115dab41617e74aa61571127b468eb7ddfce4bcac30780642abdbe192ae24c5",
+  "Created": "2027-01-01T15:30:19.857039517+03:00",
+  "Scope": "local",
+  "Driver": "bridge",
+  "EnableIPv4": true,
+  "EnableIPv6": false,
+  "IPAM": {
+   "Driver": "default",
+   "Options": {},
+   "Config": [
+    {
+     "Subnet": "172.18.0.0/16",
+     "Gateway": "172.18.0.1"
+    }
+   ]
+  },
+  "Internal": false,
+  "Attachable": false,
+  "Ingress": false,
+  "ConfigFrom": {
+   "Network": ""
+  },
+  "ConfigOnly": false,
+  "Options": {},
+  "Labels": {}
+ }
+]

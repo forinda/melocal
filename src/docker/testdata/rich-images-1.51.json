@@ -1,0 +1,17 @@
+[
+ {
+  "Containers": 2,
+  "Created": 1797531694,
+  "Id": "sha256:6de07bee81fe36cce401b8626859b046db157c8cbb6598eb161c2f0736722a3d",
+  "Labels": null,
+  "ParentId": "",
+  "RepoDigests": [
+   "node@sha256:5f34ae846dc28d3666d2929d94301a3cf79ca946c36f467525ee869dfb171e33"
+  ],
+  "RepoTags": [
+   "node:26-alpine"
+  ],
+  "SharedSize": -1,
+  "Size": 180349978
+ }
+]

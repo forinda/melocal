@@ -1,0 +1,155 @@
+[
+ {
+  "Id": "6ae1e217f029f96fab1f6ac660cee700d9c984afbcedadb4ebb98510ef7d0530",
+  "Names": [
+   "/bare"
+  ],
+  "Image": "node:26-alpine",
+  "ImageID": "sha256:6de07bee81fe36cce401b8626859b046db157c8cbb6598eb161c2f0736722a3d",
+  "Command": "docker-entrypoint.sh sleep 600",
+  "Created": 1798806631,
+  "Ports": [],
+  "Labels": {},
+  "State": "running",
+  "Status": "Up 27 seconds",
+  "HostConfig": {
+   "NetworkMode": "bridge"
+  },
+  "NetworkSettings": {
+   "Networks": {
+    "bridge": {
+     "IPAMConfig": null,
+     "Links": null,
+     "Aliases": null,
+     "DriverOpts": null,
+     "GwPriority": 0,
+     "NetworkID": "",
+     "EndpointID": "",
+     "Gateway": "",
+     "IPAddress": "",
+     "MacAddress": "",
+     "IPPrefixLen": 0,
+     "IPv6Gateway": "",
+     "GlobalIPv6Address": "",
+     "GlobalIPv6PrefixLen": 0,
+     "DNSNames": null
+    }
+   }
+  },
+  "Mounts": []
+ },
+ {
+  "Id": "f67ab2e219cac66c23feed4cde366ce99c38fe95dafb08a18675c9b7c1e1490b",
+  "Names": [
+   "/rich"
+  ],
+  "Image": "node:26-alpine",
+  "ImageID": "sha256:6de07bee81fe36cce401b8626859b046db157c8cbb6598eb161c2f0736722a3d",
+  "Command": "docker-entrypoint.sh sleep 600",
+  "Created": 1798806630,
+  "Ports": [
+   {
+    "IP": "0.0.0.0",
+    "PrivatePort": 443,
+    "PublicPort": 18443,
+    "Type": "tcp"
+   },
+   {
+    "IP": "::",
+    "PrivatePort": 443,
+    "PublicPort": 18443,
+    "Type": "tcp"
+   },
+   {
+    "IP": "0.0.0.0",
+    "PrivatePort": 80,
+    "PublicPort": 18080,
+    "Type": "tcp"
+   },
+   {
+    "IP": "::",
+    "PrivatePort": 80,
+    "PublicPort": 18080,
+    "Type": "tcp"
+   }
+  ],
+  "Labels": {
+   "com.docker.compose.depends_on": "db:service_healthy:false",
+   "com.docker.compose.project": "shop",
+   "com.docker.compose.service": "web"
+  },
+  "State": "running",
+  "Status": "Up 28 seconds",
+  "HostConfig": {
+   "NetworkMode": "front"
+  },
+  "NetworkSettings": {
+   "Networks": {
+    "back": {
+     "IPAMConfig": {},
+     "Links": null,
+     "Aliases": null,
+     "DriverOpts": null,
+     "GwPriority": 0,
+     "NetworkID": "2115dab41617e74aa61571127b468eb7ddfce4bcac30780642abdbe192ae24c5",
+     "EndpointID": "3831e51dedf1cf1c2635faaa919b3373f08c430daa98d947b0cc23ad3eaa9cd2",
+     "Gateway": "172.18.0.1",
+     "IPAddress": "172.18.0.2",
+     "MacAddress": "76:c8:d9:82:27:e9",
+     "IPPrefixLen": 16,
+     "IPv6Gateway": "",
+     "GlobalIPv6Address": "",
+     "GlobalIPv6PrefixLen": 0,
+     "DNSNames": null
+    },
+    "front": {
+     "IPAMConfig": null,
+     "Links": null,
+     "Aliases": null,
+     "DriverOpts": null,
+     "GwPriority": 0,
+     "NetworkID": "1a9161c29fdbce70fe4d1554e94cd4dbbde74cee0c195c048589b58bcf8135fb",
+     "EndpointID": "ed47412fe67f556479d6dbb94f24366d7977f550c7692826b6ab3ea353aa2462",
+     "Gateway": "172.17.0.1",
+     "IPAddress": "172.17.0.2",
+     "MacAddress": "62:a2:71:ea:c3:6e",
+     "IPPrefixLen": 16,
+     "IPv6Gateway": "",
+     "GlobalIPv6Address": "",
+     "GlobalIPv6PrefixLen": 0,
+     "DNSNames": null
+    }
+   }
+  },
+  "Mounts": [
+   {
+    "Type": "bind",
+    "Source": "/srv/app/hostdir",
+    "Destination": "/etc/app",
+    "Mode": "ro",
+    "RW": false,
+    "Propagation": "rprivate"
+   },
+   {
+    "Type": "volume",
+    "Name": "shopdata",
+    "Source": "/var/lib/docker/volumes/shopdata/_data",
+    "Destination": "/var/lib/data",
+    "Driver": "local",
+    "Mode": "z",
+    "RW": true,
+    "Propagation": ""
+   },
+   {
+    "Type": "volume",
+    "Name": "shoplogs",
+    "Source": "/var/lib/docker/volumes/shoplogs/_data",
+    "Destination": "/var/log/app",
+    "Driver": "local",
+    "Mode": "z",
+    "RW": true,
+    "Propagation": ""
+   }
+  ]
+ }
+]

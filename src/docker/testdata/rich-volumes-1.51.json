@@ -1,0 +1,23 @@
+{
+ "Volumes": [
+  {
+   "CreatedAt": "2027-01-01T15:30:19+03:00",
+   "Driver": "local",
+   "Labels": null,
+   "Mountpoint": "/var/lib/docker/volumes/shopdata/_data",
+   "Name": "shopdata",
+   "Options": null,
+   "Scope": "local"
+  },
+  {
+   "CreatedAt": "2027-01-01T15:30:19+03:00",
+   "Driver": "local",
+   "Labels": null,
+   "Mountpoint": "/var/lib/docker/volumes/shoplogs/_data",
+   "Name": "shoplogs",
+   "Options": null,
+   "Scope": "local"
+  }
+ ],
+ "Warnings": null
+}

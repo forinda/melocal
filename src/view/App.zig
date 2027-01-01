@@ -3,8 +3,7 @@
 //! The app's state and its screen.
 //!
 //! zui is immediate mode: `screen` is built from this state every frame,
-//! and events come back as `Msg` values for `update`. The only state so
-//! far is whether the Docker engine answered (#13); the graph is #17.
+//! and events come back as `Msg` values for `update`.
 
 const std = @import("std");
 const zui = @import("zui");
@@ -14,6 +13,8 @@ const events = @import("../docker/events.zig");
 const commands = @import("commands.zig");
 const settings = @import("../store/settings.zig");
 const activity = @import("../store/activity.zig");
+const Graph = @import("../graph/Graph.zig");
+const graph_docker = @import("../graph/docker.zig");
 
 const App = @This();
 
@@ -29,9 +30,9 @@ const App = @This();
 // first frame after a resume reconnects, with no timer to have been
 // missed while it was off.
 
-/// What the engine is running, counted from the last snapshot. The graph
-/// itself is #17; until then this is enough to prove the pipeline: a
-/// container started in another terminal changes these within a frame.
+/// What the engine is running, counted from the last snapshot. Kept
+/// beside the graph because the status bar wants a total without walking
+/// every node.
 pub const Counts = struct {
     containers: usize = 0,
     running: usize = 0,
@@ -109,6 +110,16 @@ backoff: events.Backoff = .{},
 /// The map is not to be trusted while this is set, and says so.
 resyncing: bool = false,
 counts: Counts = .{},
+
+/// The current snapshot, rebuilt by every relist. Null before the first
+/// one and after a failed connect, which is the difference between "no
+/// map yet" and "a map with nothing in it".
+graph: ?Graph = null,
+/// Which link the panel is showing, as an index into `graph.edges`.
+/// `zui.widgets.list` writes this itself when a row is clicked or the
+/// keys move, so there is no message for it. Reset by every relist,
+/// because the next snapshot's edge at this index is a different link.
+selected_link: usize = 0,
 /// The last event, for the status line: proof the stream is live.
 last_event: [96]u8 = undefined,
 last_event_len: usize = 0,
@@ -209,6 +220,7 @@ pub fn deinit(app: *App) void {
     if (app.log) |*log| log.close();
     app.palette_query.deinit(app.gpa);
     if (app.stream) |*stream| stream.close();
+    if (app.graph) |*g| g.deinit();
     if (app.engine.len != 0 or app.engine.up) app.docker.deinit();
     app.* = undefined;
 }
@@ -243,6 +255,25 @@ fn relist(app: *App) void {
         .volumes = vs.items.Volumes.len,
         .networks = ns.items.len,
     };
+
+    // A whole new snapshot, swapped in only once it is built: a half-built
+    // graph must never be what the next frame draws, and the old one is
+    // dropped in one piece.
+    var next: Graph = .init(app.gpa);
+    graph_docker.build(&next, Context.local.name, .{
+        .containers = cs.items,
+        .images = is.items,
+        .volumes = vs.items.Volumes,
+        .networks = ns.items,
+    }) catch {
+        next.deinit();
+        return;
+    };
+
+    if (app.graph) |*old| old.deinit();
+    app.graph = next;
+    // The selection was an index into the graph just dropped.
+    app.selected_link = 0;
     app.resyncing = false;
 }
 
@@ -257,6 +288,10 @@ fn openStream(app: *App) void {
 /// until the relist that follows.
 fn dropStream(app: *App) void {
     if (app.stream) |*stream| stream.close();
+    // The graph stays. A dropped stream means the map is stale, not that
+    // it is wrong: `resyncing` says so, and the relist that follows
+    // replaces it. Freeing it here would blank the window every time the
+    // engine hiccupped.
     app.stream = null;
     app.watching = false;
     app.resyncing = true;
@@ -389,11 +424,84 @@ fn canvas(app: *const App, ui: *Ui) Ui.Of(.column) {
 }
 
 /// Where a selected thing's detail will go [E5].
+/// A pointer to the snapshot, or null.
+///
+/// `&(app.graph orelse ...)` looks like this and is not: `orelse` yields
+/// the payload by value, so the `&` takes the address of a copy on the
+/// stack that dies at the end of the statement. Reading a graph through
+/// such a pointer reads whatever later used that stack, and `Graph`
+/// holds an arena whose buffer list is then walked on free. Capturing
+/// with `|*g|` points into `app.graph` itself.
+fn snapshot(app: *const App) ?*const Graph {
+    if (app.graph) |*g| return g;
+    return null;
+}
+
 fn panel(app: *const App, ui: *Ui) Ui.Of(.column) {
-    _ = app;
-    return ui.column().set(.padding, .all(.lg)).set(.gap, .sm).mount(.{
-        ui.label("Detail").set(.role, .heading),
-        ui.label("Select something on the map to see it here."),
+    // The column has to fill the pane before anything inside it can grow:
+    // without this the list is given no height at all, so it draws no
+    // rows and cannot be focused.
+    const area = ui.column().set(.height, .grow).set(.padding, .all(.lg)).set(.gap, .sm);
+    const heading = ui.label("Links").set(.role, .heading);
+
+    const g = app.snapshot() orelse return area.mount(.{
+        heading,
+        ui.label("Nothing read from the engine yet."),
+    });
+
+    if (g.edgeCount() == 0) {
+        return area.mount(.{
+            heading,
+            ui.label("Nothing on this machine is linked to anything else."),
+        });
+    }
+
+    // The list keeps the selection itself and builds only the rows in
+    // view, so a machine with thousands of links costs the same as one
+    // with ten. It is also one Tab stop with the arrow keys working,
+    // which a column of buttons would not be.
+    return area.mount(.{
+        heading,
+        ui.list(g.edgeCount(), .selected_link, linkRow)
+            .set(.label, "Links between what is running")
+            .set(.height, .grow),
+        ui.separator(),
+        app.evidence(ui, g),
+    });
+}
+
+/// One link, as `from kind to`.
+fn linkRow(app: *const App, ui: *Ui, index: usize) Ui.Node {
+    const g = app.snapshot() orelse return ui.label("").node();
+    if (index >= g.edges.items.len) return ui.label("").node();
+    const edge = g.edges.items[index];
+
+    const from = g.byId(edge.from);
+    const to = g.byId(edge.to);
+    return ui.label(ui.fmt("{s} {t} {s}", .{
+        if (from) |node| node.name else edge.from,
+        edge.kind,
+        if (to) |node| node.name else edge.to,
+    })).node();
+}
+
+/// What the selected link says about itself: the engine's own words for
+/// why melocal drew it, so somebody can check rather than trust.
+fn evidence(app: *const App, ui: *Ui, g: *const Graph) Ui.Of(.column) {
+    const area = ui.column().set(.gap, .xs);
+    if (app.selected_link >= g.edges.items.len) return area.mount(.{});
+    const edge = g.edges.items[app.selected_link];
+
+    return area.mount(.{
+        ui.label("Why this link").set(.weight, .bold),
+        ui.label(edge.evidence),
+        // Said out loud, because a guess must never read as a fact. Every
+        // link from [E2] is declared; #19 adds inferred ones.
+        ui.label(switch (edge.confidence) {
+            .declared => "The engine states this outright.",
+            .inferred => "melocal worked this out, and could be wrong.",
+            .observed => "Seen happening.",
+        }),
     });
 }
 
@@ -814,6 +922,36 @@ test "a dropped stream marks the map as not to be trusted, and backs off" {
     try testing.expect(app.resyncing);
 }
 
+test "a dropped stream leaves the map standing, and relisting replaces it once" {
+    const gpa = testing.allocator;
+    std.Io.Dir.accessAbsolute(testing.io, Docker.default_socket, .{}) catch return error.SkipZigTest;
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+
+    var app = init(gpa, testing.io, &env);
+    defer app.deinit();
+    if (!app.engine.up) return error.SkipZigTest;
+    const before = (app.snapshot() orelse return error.SkipZigTest).liveNodes();
+
+    // The engine going away must not blank the window: what is drawn is
+    // the last thing melocal knew, marked stale, until a relist replaces
+    // it. An earlier version freed the graph here and left the optional
+    // holding freed memory, so the next relist freed it a second time.
+    app.dropStream();
+    try testing.expect(app.resyncing);
+    try testing.expect(app.graph != null);
+    try testing.expectEqual(before, app.snapshot().?.liveNodes());
+
+    // And the relist that follows swaps in a new one, dropping the old
+    // exactly once. Twice over, because the bug only showed on the
+    // second.
+    app.relist();
+    app.relist();
+    try testing.expect(app.graph != null);
+    try testing.expect(!app.resyncing);
+}
+
 test "against the engine on this machine, a reopened stream clears resyncing" {
     const gpa = testing.allocator;
     std.Io.Dir.accessAbsolute(testing.io, Docker.default_socket, .{}) catch return error.SkipZigTest;
@@ -922,14 +1060,14 @@ test "the shell has a canvas, a panel that can be hidden, and a status bar" {
     // splitter, which is what makes it draggable and movable by keyboard
     // without any of that being written here.
     _ = try zui.testing.Finder.of(&ui).one(.{ .role = .separator });
-    _ = try zui.testing.Finder.of(&ui).one(.{ .label = "Detail" });
+    _ = try zui.testing.Finder.of(&ui).one(.{ .label = "Links" });
     _ = try zui.testing.Finder.of(&ui).one(.{ .role = .status });
 
     // Hidden, the panel goes and the divider with it; the canvas and the
     // status bar stay, because the status bar is on every screen.
     app.panel_open = false;
     try ui.run(testing.io, &w, &app, build);
-    try testing.expectError(error.NoNode, zui.testing.Finder.of(&ui).one(.{ .label = "Detail" }));
+    try testing.expectError(error.NoNode, zui.testing.Finder.of(&ui).one(.{ .label = "Links" }));
     try testing.expectError(error.NoNode, zui.testing.Finder.of(&ui).one(.{ .role = .separator }));
     _ = try zui.testing.Finder.of(&ui).one(.{ .role = .status });
     _ = try zui.testing.Finder.of(&ui).one(.{ .label = "melocal" });

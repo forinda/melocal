@@ -39,6 +39,7 @@ test {
     _ = @import("store/activity.zig");
     _ = @import("graph/model.zig");
     _ = @import("graph/Graph.zig");
+    _ = @import("graph/docker.zig");
     _ = @import("docker/Client.zig");
     _ = @import("docker/model.zig");
     _ = @import("docker/ports.zig");
