@@ -468,3 +468,188 @@ test "a shortcut runs its command" {
     try ui.run(testing.io, &w, &app, build);
     try testing.expect(!app.panel_open);
 }
+
+// ---------------------------------------------------------------------
+// Numbered snapshots and recovery (#20).
+
+/// Lists the engine afresh and builds a graph from it, with none of the
+/// app's state involved.
+///
+/// This is the yardstick every recovery is measured against: counts can
+/// agree while the contents do not, so the only assertion that really
+/// says the map matches reality is comparing it with an independent
+/// listing of the same machine.
+fn freshGraph(gpa: std.mem.Allocator, arena: std.mem.Allocator, docker: *Docker) !Graph {
+    const cs = try model.containers(docker, arena);
+    const is = try model.images(docker, arena);
+    const vs = try model.volumes(docker, arena);
+    const ns = try model.networks(docker, arena);
+
+    var g: Graph = .init(gpa);
+    errdefer g.deinit();
+    try graph_docker.build(&g, "local docker", .{
+        .containers = cs.items,
+        .images = is.items,
+        .volumes = vs.items.Volumes,
+        .networks = ns.items,
+    });
+    return g;
+}
+
+/// Whether the app's map agrees with a fresh listing of the same engine.
+///
+/// The inferred links are left out of the comparison: `freshGraph` does
+/// not infer, and a guess is not part of what the engine states.
+fn agreesWithEngine(app: *subject, gpa: std.mem.Allocator) !bool {
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+
+    var fresh = try freshGraph(gpa, arena_state.allocator(), &app.docker);
+    defer fresh.deinit();
+
+    const mine = app.snapshot() orelse return false;
+
+    // Every node the fresh listing found is in the map, the same way.
+    for (fresh.nodes.items) |node| {
+        if (node.id.len == 0) continue;
+        const match = mine.byId(node.id) orelse return false;
+        if (!std.mem.eql(u8, node.kind, match.kind)) return false;
+        if (!std.mem.eql(u8, node.name, match.name)) return false;
+        if (!std.mem.eql(u8, node.layout_key, match.layout_key)) return false;
+    }
+    if (mine.liveNodes() != fresh.liveNodes()) return false;
+
+    // And every declared link.
+    for (fresh.edges.items) |edge| {
+        for (mine.edges.items) |candidate| {
+            if (candidate.confidence != .declared) continue;
+            if (std.mem.eql(u8, edge.from, candidate.from) and
+                std.mem.eql(u8, edge.to, candidate.to) and
+                edge.kind == candidate.kind) break;
+        } else return false;
+    }
+    return true;
+}
+
+test "every listing is the next snapshot, and the map says which" {
+    const gpa = testing.allocator;
+    std.Io.Dir.accessAbsolute(testing.io, Docker.default_socket, .{}) catch return error.SkipZigTest;
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+
+    var app = subject.init(gpa, testing.io, &env);
+    defer app.deinit();
+    if (!app.engine.up) return error.SkipZigTest;
+
+    // `init` connected and listed, so there is a first snapshot.
+    const first = (app.snapshot() orelse return error.SkipZigTest).seq;
+    try testing.expect(first >= 1);
+
+    // Each listing is the next number, never the same one twice: a
+    // snapshot number that stops moving while the machine changes is a
+    // map that has quietly stopped following.
+    app.relist();
+    try testing.expectEqual(first + 1, app.snapshot().?.seq);
+    app.relist();
+    try testing.expectEqual(first + 2, app.snapshot().?.seq);
+}
+
+test "recovery: the engine's stream drops, and the map comes back agreeing" {
+    const gpa = testing.allocator;
+    std.Io.Dir.accessAbsolute(testing.io, Docker.default_socket, .{}) catch return error.SkipZigTest;
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+
+    var app = subject.init(gpa, testing.io, &env);
+    defer app.deinit();
+    if (!app.engine.up) return error.SkipZigTest;
+    try testing.expect(try agreesWithEngine(&app, gpa));
+
+    const before = app.snapshot().?.seq;
+
+    // The stream goes. Events are missed from here, which is why a
+    // relist follows rather than trusting what is drawn.
+    app.dropStream();
+    try testing.expect(app.resyncing);
+    // The map is still up, marked stale rather than blanked.
+    try testing.expect(app.graph != null);
+
+    app.openStream();
+    app.relist();
+
+    try testing.expect(!app.resyncing);
+    try testing.expect(app.snapshot().?.seq > before);
+    // The assertion that matters: not that it looks right, that it is
+    // the same as listing the machine again from scratch.
+    try testing.expect(try agreesWithEngine(&app, gpa));
+}
+
+test "recovery: a relist against a dead engine keeps the last good map" {
+    const gpa = testing.allocator;
+    std.Io.Dir.accessAbsolute(testing.io, Docker.default_socket, .{}) catch return error.SkipZigTest;
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+
+    var app = subject.init(gpa, testing.io, &env);
+    defer app.deinit();
+    if (!app.engine.up) return error.SkipZigTest;
+
+    const good = app.snapshot().?.seq;
+    const nodes = app.snapshot().?.liveNodes();
+
+    // The engine goes away under it. Every listing fails, so there is
+    // nothing to build a snapshot from.
+    app.docker.socket_path = "/var/run/melocal-no-such-engine.sock";
+    app.relist();
+
+    // The map is the last one that was true, at its own number, rather
+    // than an empty map pretending the machine is empty.
+    try testing.expect(app.graph != null);
+    try testing.expectEqual(good, app.snapshot().?.seq);
+    try testing.expectEqual(nodes, app.snapshot().?.liveNodes());
+}
+
+test "recovery: a laptop that slept comes back with a map that agrees" {
+    const gpa = testing.allocator;
+    std.Io.Dir.accessAbsolute(testing.io, Docker.default_socket, .{}) catch return error.SkipZigTest;
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var w = try zui.headless.Window.open(gpa, 800, 600, 1);
+    defer w.close();
+
+    var app = subject.init(gpa, testing.io, &env);
+    defer app.deinit();
+    if (!app.engine.up) return error.SkipZigTest;
+
+    // Asleep: the stream is gone and a retry is due at some point on the
+    // frame clock.
+    app.dropStream();
+    try testing.expect(app.resyncing);
+
+    // Waking up is a frame clock that jumped. A deadline in the past is
+    // simply in the past, which is why this is timed against the frame
+    // and not with a timer that would have been missed while the machine
+    // was off. The existing test of this uses a dead engine; here the
+    // engine is real, so what the map says can be checked.
+    w.advance(4 * 60 * 60 * 1000);
+    try ui.run(testing.io, &w, &app, subject.build);
+
+    try testing.expect(app.stream != null);
+    try testing.expect(!app.resyncing);
+    try testing.expect(try agreesWithEngine(&app, gpa));
+}
+
+test "recovery: a cluster that cannot be reached" {
+    // [E8] is not built, so there is no cluster to lose: the Kubernetes
+    // watch, its 410 Gone and the resync that follows land with #37.
+    // Saying so here rather than leaving the story's fourth case looking
+    // covered.
+    return error.SkipZigTest;
+}

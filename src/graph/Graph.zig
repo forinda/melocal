@@ -31,6 +31,15 @@ arena_state: std.heap.ArenaAllocator,
 nodes: std.ArrayList(Node) = .empty,
 edges: std.ArrayList(Edge) = .empty,
 
+/// Which snapshot this is (#20). Every listing produces the next number.
+///
+/// With no browser and no HTTP boundary there is no consumer to fall
+/// behind, so this is not a wire protocol's sequence. It is what makes a
+/// missed update detectable instead of invisible: the window can say how
+/// old the map is, and a test can say which snapshot it is asserting
+/// against.
+seq: u64 = 0,
+
 /// Node id to its index in `nodes`.
 by_id: std.StringHashMapUnmanaged(usize) = .empty,
 /// Layout key to the indices sharing it. A key is shared while a
@@ -244,4 +253,39 @@ pub fn liveNodes(g: *const Graph) usize {
 
 pub fn edgeCount(g: *const Graph) usize {
     return g.edges.items.len;
+}
+
+/// Whether two snapshots describe the same machine: the same live nodes,
+/// each with the same kind, name and status, and the same links between
+/// them.
+///
+/// This is how a recovery is checked (#20). After an engine comes back,
+/// comparing the recovered graph with a freshly listed one is the only
+/// assertion that really says the map matches reality — counts can agree
+/// while the contents do not.
+///
+/// The sequence numbers are not compared: two listings of an unchanged
+/// machine are equal whatever order they happened in.
+pub fn sameAs(g: *const Graph, other: *const Graph) bool {
+    if (g.liveNodes() != other.liveNodes()) return false;
+    if (g.edgeCount() != other.edgeCount()) return false;
+
+    for (g.nodes.items) |node| {
+        if (node.id.len == 0) continue;
+        const match = other.byId(node.id) orelse return false;
+        if (!std.mem.eql(u8, node.kind, match.kind)) return false;
+        if (!std.mem.eql(u8, node.name, match.name)) return false;
+        if (!std.mem.eql(u8, node.layout_key, match.layout_key)) return false;
+        if (node.status != match.status) return false;
+    }
+
+    for (g.edges.items) |edge| {
+        for (other.edges.items) |candidate| {
+            if (std.mem.eql(u8, edge.from, candidate.from) and
+                std.mem.eql(u8, edge.to, candidate.to) and
+                edge.kind == candidate.kind and
+                std.mem.eql(u8, edge.evidence, candidate.evidence)) break;
+        } else return false;
+    }
+    return true;
 }

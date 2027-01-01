@@ -17,6 +17,7 @@ const dismissed = @import("../store/dismissed.zig");
 const Graph = @import("../graph/Graph.zig");
 const graph_docker = @import("../graph/docker.zig");
 const infer = @import("../graph/infer.zig");
+const links = @import("parts/links.zig");
 
 const App = @This();
 
@@ -82,6 +83,16 @@ panel_open: bool = true,
 /// melocal that cannot write its config is still a working melocal, so
 /// this is never fatal.
 store: ?settings.Store = null,
+/// How many snapshots have been listed (#20). The graph carries the
+/// number it was built with, so the window can say how old the map is.
+snapshots: u64 = 0,
+/// How many times events were known to have been missed: every dropped
+/// stream is a gap, because the engine went on changing while melocal
+/// was not listening. Each one is followed by a full relist.
+gaps: u64 = 0,
+/// How many graph-changing events have arrived since the last listing.
+/// Reset by the listing that follows them.
+events_since: u64 = 0,
 /// The frame clock as of this frame, for the code that runs outside one.
 last_frame_ms: i64 = 0,
 /// The inferred links somebody has said are wrong. Null when the data
@@ -346,10 +357,14 @@ pub fn relist(app: *App) void {
 
     app.inferOver(&next, arena, cs.items);
 
+    app.snapshots += 1;
+    next.seq = app.snapshots;
+
     if (app.graph) |*old| old.deinit();
     app.graph = next;
     // The selection was an index into the graph just dropped.
     app.selected_link = 0;
+    app.events_since = 0;
     app.resyncing = false;
 }
 
@@ -364,6 +379,10 @@ pub fn openStream(app: *App) void {
 /// until the relist that follows.
 pub fn dropStream(app: *App) void {
     if (app.stream) |*stream| stream.close();
+    // A stream that was actually carrying events and then stopped is a
+    // gap: the engine went on changing while nobody was listening. The
+    // relist that follows is what closes it.
+    if (app.watching) app.gaps += 1;
     // The graph stays. A dropped stream means the map is stale, not that
     // it is wrong: `resyncing` says so, and the relist that follows
     // replaces it. Freeing it here would blank the window every time the
@@ -456,7 +475,7 @@ fn screen(app: *const App, ui: *Ui) void {
         _ = root.mount(.{
             ui.split(.split_at).set(.height, .grow).mount(.{
                 app.canvas(ui),
-                app.panel(ui),
+                links.panel(app, ui),
             }),
             app.statusBar(ui),
             app.commandPalette(ui),
@@ -514,102 +533,11 @@ pub fn snapshot(app: *const App) ?*const Graph {
     return null;
 }
 
-fn panel(app: *const App, ui: *Ui) Ui.Of(.column) {
-    // The column has to fill the pane before anything inside it can grow:
-    // without this the list is given no height at all, so it draws no
-    // rows and cannot be focused.
-    const area = ui.column().set(.height, .grow).set(.padding, .all(.lg)).set(.gap, .sm);
-    const heading = ui.label("Links").set(.role, .heading);
-
-    const g = app.snapshot() orelse return area.mount(.{
-        heading,
-        ui.label("Nothing read from the engine yet."),
-    });
-
-    if (g.edgeCount() == 0) {
-        return area.mount(.{
-            heading,
-            ui.label("Nothing on this machine is linked to anything else."),
-        });
-    }
-
-    // The list keeps the selection itself and builds only the rows in
-    // view, so a machine with thousands of links costs the same as one
-    // with ten. It is also one Tab stop with the arrow keys working,
-    // which a column of buttons would not be.
-    return area.mount(.{
-        heading,
-        ui.list(g.edgeCount(), .selected_link, linkRow)
-            .set(.label, "Links between what is running")
-            .set(.height, .grow),
-        ui.separator(),
-        app.evidence(ui, g),
-    });
-}
-
-/// One link, as `from kind to`.
-fn linkRow(app: *const App, ui: *Ui, index: usize) Ui.Node {
-    const g = app.snapshot() orelse return ui.label("").node();
-    if (index >= g.edges.items.len) return ui.label("").node();
-    const edge = g.edges.items[index];
-
-    const from = g.byId(edge.from);
-    const to = g.byId(edge.to);
-    const text = ui.fmt("{s}{s} {t} {s}", .{
-        // A guess is marked in the list too, not only once it is picked.
-        if (edge.confidence == .inferred) "? " else "",
-        if (from) |node| node.name else edge.from,
-        edge.kind,
-        if (to) |node| node.name else edge.to,
-    });
-
-    if (edge.confidence == .inferred) {
-        return ui.label(text).set(.color, guess_color).node();
-    }
-    return ui.label(text).node();
-}
-
-/// What the selected link says about itself: the engine's own words for
-/// why melocal drew it, so somebody can check rather than trust.
-fn evidence(app: *const App, ui: *Ui, g: *const Graph) Ui.Of(.column) {
-    const area = ui.column().set(.gap, .xs);
-    if (app.selected_link >= g.edges.items.len) return area.mount(.{});
-    const edge = g.edges.items[app.selected_link];
-
-    // Two mounts, because a guess gets a way to say it is wrong and a
-    // declared link does not, and zui has no conditional child.
-    if (edge.confidence == .inferred) {
-        return area.mount(.{
-            ui.label("Why this link").set(.weight, .bold),
-            ui.label(edge.evidence),
-            ui.label("melocal worked this out, and could be wrong.").set(.color, guess_color),
-            // A guess that cannot be got rid of is worse than no guess.
-            ui.button("This is wrong").on(.click, .dismiss_link),
-            ui.label(app.dismissalNote()).set(.color, guess_color),
-        });
-    }
-
-    return area.mount(.{
-        ui.label("Why this link").set(.weight, .bold),
-        ui.label(edge.evidence),
-        // Said out loud, because a guess must never read as a fact.
-        ui.label(switch (edge.confidence) {
-            .declared => "The engine states this outright.",
-            .observed => "Seen happening.",
-            .inferred => unreachable,
-        }),
-    });
-}
-
-/// Amber: a guess is marked as one wherever it appears, which is what
-/// dashed lines will do on the map.
-const guess_color: zui.Color = .hex(0xb45309);
-
 /// Whether a dismissal will actually be remembered.
 ///
 /// A window that cannot write its data directory still works, but a click
 /// that silently does not last is worse than one that says so.
-fn dismissalNote(app: *const App) []const u8 {
+pub fn dismissalNote(app: *const App) []const u8 {
     const store = app.dismissals orelse return "This will come back next time: the file cannot be written.";
     if (store.read_only) return "This will come back next time: the file was written by a newer melocal.";
     return "Dismissing it keeps it hidden after a restart.";
@@ -627,7 +555,7 @@ fn dismissalNote(app: *const App) []const u8 {
 fn statusBar(app: *const App, ui: *Ui) Ui.Of(.status_bar) {
     return ui.statusBar()
         .set(.left, &.{app.context().name})
-        .set(.right, &.{app.followText()});
+        .set(.right, &.{ app.snapshotText(ui), app.followText() });
 }
 
 fn commandPalette(app: *const App, ui: *Ui) Ui.Of(.palette) {
@@ -641,10 +569,26 @@ pub fn context(app: *const App) Context {
 /// What the status bar says about following the engine.
 fn followText(app: *const App) []const u8 {
     if (!app.engine.up) return "Not connected.";
-    if (app.resyncing) return "Reconnecting and listing again...";
+    // Said while it runs, because a map being rebuilt is a map that may
+    // disagree with the machine for a moment, and somebody looking at it
+    // should know that rather than trust it.
+    if (app.resyncing) return "Events were missed. Listing everything again...";
     if (app.stream == null) return "Not following changes.";
     if (app.last_event_len > 0) return app.lastEvent();
     return "Live.";
+}
+
+/// Which snapshot the map is, and how much has happened since (#20).
+///
+/// Shown so that a map which has quietly stopped following is visible as
+/// one: "snapshot 12" that never becomes 13 while containers come and go
+/// is a bug somebody can see.
+fn snapshotText(app: *const App, ui: *Ui) []const u8 {
+    const g = app.snapshot() orelse return "No snapshot yet";
+    if (app.gaps > 0) {
+        return ui.fmt("Snapshot {d} · {d} recovered", .{ g.seq, app.gaps });
+    }
+    return ui.fmt("Snapshot {d}", .{g.seq});
 }
 
 pub fn build(app: *App, f: *zui.Ui.Frame) !void {
@@ -839,6 +783,7 @@ const Seen = struct {
     fn take(seen: *Seen, e: events.Event) void {
         if (!e.changesGraph()) return;
         seen.changed = true;
+        seen.app.events_since += 1;
         const written = std.fmt.bufPrint(&seen.app.last_event, "{s} {s} {s}", .{
             e.Type, e.Action, e.Actor.name() orelse e.Actor.ID[0..@min(12, e.Actor.ID.len)],
         }) catch seen.app.last_event[0..];
