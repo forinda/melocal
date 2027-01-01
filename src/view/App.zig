@@ -13,6 +13,7 @@ const model = @import("../docker/model.zig");
 const events = @import("../docker/events.zig");
 const commands = @import("commands.zig");
 const settings = @import("../store/settings.zig");
+const activity = @import("../store/activity.zig");
 
 const App = @This();
 
@@ -81,6 +82,9 @@ store: ?settings.Store = null,
 /// What was last handed to the store, so a save is asked for only when
 /// something actually moved.
 saved: settings.Settings = .{},
+/// What melocal has done. Null when it could not be opened, which is not
+/// fatal: acting without a log beats refusing to act.
+log: ?activity.Log = null,
 palette_open: bool = false,
 palette_query: std.ArrayList(u8) = .empty,
 /// This frame's commands, built in `build` and read by `screen`.
@@ -178,6 +182,11 @@ fn loadSettings(app: *App, environ: *const std.process.Environ.Map) void {
         ),
     };
 
+    app.log = settings.openLog(app.gpa, app.io, environ) catch |err| blk: {
+        std.log.warn("the activity log is not being written: {t}", .{err});
+        break :blk null;
+    };
+
     const value = store.value.clamped();
     app.split_at = value.split_at;
     app.panel_open = value.panel_open;
@@ -197,6 +206,7 @@ pub fn deinit(app: *App) void {
     // Writes anything still owed, so settings changed in the last second
     // before quitting are not lost.
     if (app.store) |*store| store.deinit();
+    if (app.log) |*log| log.close();
     app.palette_query.deinit(app.gpa);
     if (app.stream) |*stream| stream.close();
     if (app.engine.len != 0 or app.engine.up) app.docker.deinit();
@@ -262,13 +272,32 @@ pub fn connect(app: *App) void {
     var arena_state: std.heap.ArenaAllocator = .init(app.gpa);
     defer arena_state.deinit();
 
+    const was_up = app.engine.up;
+
     const info = app.docker.connect(arena_state.allocator()) catch |err| {
         app.engine.say(false, "{s}", .{reason(err)});
+        // Only on the way down, not on every failed retry: a log that
+        // repeats "disconnect" every few seconds while Docker is off
+        // buries everything else in it.
+        if (was_up) app.note(.{
+            .at_ms = app.nowMs(),
+            .action = .disconnect,
+            .kind = .engine,
+            .result = .failed,
+            .detail = reason(err),
+        });
         return;
     };
 
     app.engine.say(true, "Docker {s} · API {f} · {s}/{s}", .{
         info.Version, app.docker.api, info.Os, info.Arch,
+    });
+    if (!was_up) app.note(.{
+        .at_ms = app.nowMs(),
+        .action = .connect,
+        .kind = .engine,
+        .name = info.Version,
+        .result = .ok,
     });
     app.backoff.reset();
     app.relist();
@@ -412,6 +441,23 @@ pub fn build(app: *App, f: *zui.Ui.Frame) !void {
 
     try zui.builder.render(f, app, screen);
     try app.runCommands(f);
+}
+
+/// The wall clock in milliseconds, for a log record's time.
+///
+/// The frame clock will not do here: a log read tomorrow needs a time
+/// somebody can match against `docker ps`, not milliseconds since the
+/// window opened.
+fn nowMs(app: *const App) i64 {
+    const at = std.Io.Clock.real.now(app.io);
+    return @intCast(@divFloor(at.nanoseconds, std.time.ns_per_ms));
+}
+
+/// Notes something melocal did, if there is a log to note it in.
+fn note(app: *App, record: activity.Record) void {
+    if (app.log) |*log| {
+        log.append(record) catch |err| std.log.warn("the activity log was not written: {t}", .{err});
+    }
 }
 
 /// Tells the store when a remembered value has moved.

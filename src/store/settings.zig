@@ -30,6 +30,8 @@
 const std = @import("std");
 const zui = @import("zui");
 
+const activity = @import("activity.zig");
+
 /// Reverse DNS, because `zui.paths` requires it of an app id: it becomes
 /// a directory name, so `melocal` alone would be a path element with no
 /// owner in it. The window's title is still just "melocal".
@@ -77,6 +79,20 @@ pub fn open(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.
     try zui.paths.create(io, dirs.config);
     return Store.load(gpa, io, dirs.config, file_name, .{});
 }
+
+/// Opens the activity log under the state directory, which is where
+/// history goes: it is about this machine, not a preference anyone would
+/// carry to another one.
+pub fn openLog(gpa: std.mem.Allocator, io: std.Io, env: *const std.process.Environ.Map) !activity.Log {
+    var dirs = try zui.paths.dirs(gpa, env, app_id);
+    defer dirs.deinit(gpa);
+
+    try zui.paths.create(io, dirs.state);
+    return activity.Log.open(io, dirs.state, log_name);
+}
+
+/// The activity log's name inside the state directory.
+pub const log_name = "activity.log";
 
 const testing = std.testing;
 
