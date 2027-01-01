@@ -446,12 +446,14 @@ test "against the engine on this machine, the app counts it and watches the stre
     defer app.deinit();
     if (!app.engine.up) return error.SkipZigTest; // not in the docker group
 
-    // connect() relisted and opened the stream.
-    try testing.expect(app.counts.containers > 0);
-    try testing.expect(app.counts.images > 0);
+    // connect() relisted and opened the stream. Counts are not asserted
+    // to be non-zero: CI's runners have Docker with nothing on it, which
+    // is a correct engine and an empty one. What must hold is that the
+    // relist finished and the numbers are consistent with each other.
     try testing.expect(app.counts.running <= app.counts.containers);
     try testing.expect(app.stream != null);
     try testing.expect(!app.resyncing);
+    try testing.expect(app.engine.up);
 
     try ui.run(testing.io, &w, &app, build);
 
