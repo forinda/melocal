@@ -831,3 +831,176 @@ fn onTheMap(gpa: std.mem.Allocator, nodes: []const zui.semantics.Node, map: zui.
     }
     return out.toOwnedSlice(gpa);
 }
+
+// ---------------------------------------------------------------------
+// The table (#24).
+
+/// An app holding a hand-built machine, with no engine behind it.
+///
+/// The same shape as the map tests above: a real engine would list
+/// first and then leak when its snapshot was replaced.
+fn withMachine(gpa: std.mem.Allocator, env: *std.process.Environ.Map, count: usize) !subject {
+    try env.put("DOCKER_HOST", "unix:///definitely/not/a/socket");
+    var app = init(gpa, testing.io, env);
+    errdefer app.deinit();
+
+    var g: melocal.graph.Graph = .init(gpa);
+    for (0..count) |i| {
+        const id = try std.fmt.allocPrint(gpa, "container:{d}", .{i});
+        defer gpa.free(id);
+        const key = try std.fmt.allocPrint(gpa, "local docker//compose_service/shop_{d}", .{i});
+        defer gpa.free(key);
+        const name = try std.fmt.allocPrint(gpa, "shop-svc-{d}", .{i});
+        defer gpa.free(name);
+        try g.add(.{
+            .id = id,
+            .layout_key = key,
+            .engine = .docker,
+            .context = "local docker",
+            .kind = "container",
+            .name = name,
+            .group = "shop",
+            .status = if (i % 5 == 0) .failed else .ok,
+            .reason = if (i % 5 == 0) "Exited (1) a minute ago" else "",
+            .labels = .{},
+        });
+    }
+    g.seq = 1;
+    app.graph = g;
+    app.engine.up = true;
+    app.layout_memory = .init(gpa);
+    app.placement = try melocal.view.layout.place(gpa, &app.graph.?, &app.layout_memory.?);
+    return app;
+}
+
+test "the table is a grid with titled columns and a row for every node" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var w: zui.headless.Window = try .open(gpa, 1200, 900, 1);
+    defer w.close();
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var app = try withMachine(gpa, &env, 12);
+    defer app.deinit();
+    app.show_table = true;
+    app.view_chosen = true;
+
+    try ui.run(testing.io, &w, &app, build);
+
+    const grid = try zui.testing.Finder.of(&ui).one(.{ .label = "Everything on this machine" });
+    try testing.expectEqual(zui.semantics.Role.grid, grid.role);
+
+    // Titled columns, because a cell read out without its column is a
+    // word with no idea attached to it.
+    const heads = try zui.testing.Finder.of(&ui).all(gpa, .{ .role = .columnheader });
+    defer gpa.free(heads);
+    try testing.expectEqual(melocal.view.table.columns.len, heads.len);
+    for (melocal.view.table.columns, heads) |want, got| {
+        try testing.expectEqualStrings(want.label, got.label);
+    }
+
+    try testing.expectEqual(@as(usize, 12), app.table_rows.items.items.len);
+
+    var audit = try zui.testing.audit(gpa, .fromUi(&ui, w.bitmap()));
+    defer audit.deinit();
+    try audit.expectAccessible(.{});
+}
+
+test "a row and a box on the map are the same node" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var w: zui.headless.Window = try .open(gpa, 1200, 900, 1);
+    defer w.close();
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var app = try withMachine(gpa, &env, 9);
+    defer app.deinit();
+    app.show_table = true;
+    app.view_chosen = true;
+
+    // Pick the fourth row, the way the keys would.
+    app.table_selection = .{ .at = 3, .anchor = 3 };
+    try ui.run(testing.io, &w, &app, build);
+
+    const g = app.snapshot().?;
+    const p = &app.placement.?;
+    const row_node = app.table_rows.items.items[3].node;
+    try testing.expectEqual(p.boxOfNode(row_node), app.view.selected);
+
+    // And back the other way: picking on the map picks the row.
+    const other = p.boxes.items[0].node;
+    app.show_table = false;
+    app.view.selected = 0;
+    try ui.run(testing.io, &w, &app, build);
+    try testing.expectEqual(other, app.table_rows.items.items[app.table_selection.at].node);
+    _ = g;
+}
+
+test "a machine too big for the map opens the table, and says why" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var w: zui.headless.Window = try .open(gpa, 1200, 900, 1);
+    defer w.close();
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var app = try withMachine(gpa, &env, melocal.view.table.too_many_to_draw + 1);
+    defer app.deinit();
+
+    try ui.run(testing.io, &w, &app, build);
+
+    try testing.expect(app.show_table);
+
+    // A view that changed itself without saying so would look like a
+    // bug, and somebody would go looking for the map they expected.
+    const every = try zui.testing.Finder.of(&ui).all(gpa, .{ .role = .label });
+    defer gpa.free(every);
+    var explained = false;
+    for (every) |n| {
+        if (std.mem.indexOf(u8, n.label, "than the map can show") != null) explained = true;
+    }
+    try testing.expect(explained);
+}
+
+test "a machine the map can hold opens the map" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var w: zui.headless.Window = try .open(gpa, 1200, 900, 1);
+    defer w.close();
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var app = try withMachine(gpa, &env, 20);
+    defer app.deinit();
+
+    try ui.run(testing.io, &w, &app, build);
+    try testing.expect(!app.show_table);
+    _ = try zui.testing.Finder.of(&ui).one(.{ .label = "The map" });
+}
+
+test "a view somebody chose is not taken back off them" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var w: zui.headless.Window = try .open(gpa, 1200, 900, 1);
+    defer w.close();
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var app = try withMachine(gpa, &env, melocal.view.table.too_many_to_draw + 1);
+    defer app.deinit();
+
+    // They asked for the map, on a machine the app would not have
+    // chosen it for. An app that kept overruling that would be worse
+    // than one that never helped at all.
+    app.show_table = false;
+    app.view_chosen = true;
+    try ui.run(testing.io, &w, &app, build);
+    try testing.expect(!app.show_table);
+}

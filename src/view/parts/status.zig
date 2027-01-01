@@ -130,7 +130,8 @@ pub fn worst(a: Status, b: Status) Status {
     return if (rank(b) > rank(a)) b else a;
 }
 
-fn rank(s: Status) u8 {
+/// How bad a status is, 0 being fine. The table sorts by this.
+pub fn rank(s: Status) u8 {
     return switch (s) {
         .ok => 0,
         .stopped => 1,

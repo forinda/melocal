@@ -23,6 +23,7 @@ pub const Name = enum {
     reconnect,
     refresh,
     toggle_panel,
+    toggle_view,
     open_palette,
     quit,
 };
@@ -33,6 +34,7 @@ pub const count = std.enums.values(Name).len;
 pub const Context = struct {
     engine_up: bool,
     panel_open: bool,
+    showing_table: bool = false,
 };
 
 /// Fills `out` and returns it. The actions borrow nothing that does not
@@ -57,6 +59,11 @@ pub fn table(c: Context, out: *[count]zui.Action) []const zui.Action {
             .name = "panel.toggle",
             .label = if (c.panel_open) "Hide the detail panel" else "Show the detail panel",
             .shortcut = .{ .key = .b, .mods = .{ .ctrl = true } },
+        },
+        .{
+            .name = "view.toggle",
+            .label = if (c.showing_table) "Show the map" else "Show the table",
+            .shortcut = .{ .key = .m, .mods = .{ .ctrl = true } },
         },
         .{
             .name = "palette.open",

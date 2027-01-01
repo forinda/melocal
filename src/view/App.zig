@@ -19,6 +19,7 @@ const graph_docker = @import("../graph/docker.zig");
 const infer = @import("../graph/infer.zig");
 const links = @import("parts/links.zig");
 const canvas_part = @import("parts/canvas.zig");
+const table_part = @import("parts/table.zig");
 
 const App = @This();
 
@@ -148,6 +149,20 @@ placement: ?canvas_part.Placement = null,
 layout_memory: ?canvas_part.Memory = null,
 /// Where the map is being looked at from.
 view: canvas_part.View = .{},
+/// The table instead of the map (#24).
+///
+/// Not a fallback: past a few hundred nodes it is the only one of the
+/// two that can be read, and it is the one that works without sight.
+show_table: bool = false,
+/// Whether the view has been decided, by the app or by somebody.
+view_chosen: bool = false,
+/// Set when the table was opened because the map would be a wall,
+/// so the reason can be said rather than left to be guessed at.
+table_by_default: bool = false,
+table_selection: zui.widgets.Selection = .{},
+table_sort: ?zui.widgets.Sort = null,
+table_rows: table_part.Rows = .{},
+
 /// Which projects are folded into one node (#23).
 ///
 /// By name rather than by index, so folding survives a relist: the
@@ -277,6 +292,7 @@ pub fn deinit(app: *App) void {
     if (app.graph) |*g| g.deinit();
     if (app.placement) |*p| p.deinit(app.gpa);
     if (app.layout_memory) |*m| m.deinit();
+    app.table_rows.deinit(app.gpa);
     var folded = app.collapsed.keyIterator();
     while (folded.next()) |name| app.gpa.free(name.*);
     app.collapsed.deinit(app.gpa);
@@ -551,12 +567,31 @@ fn canvas(app: *const App, ui: *Ui) Ui.Of(.column) {
         });
     }
 
+    const counts = ui.label(ui.fmt("{d} containers, {d} running · {d} images · {d} volumes · {d} networks", .{
+        c.containers, c.running, c.images, c.volumes, c.networks,
+    }));
+
+    // Two mounts again: a table and a canvas are different widgets.
+    if (app.show_table) {
+        return area.mount(.{
+            title,
+            engine,
+            counts,
+            ui.label(app.tableNote()).set(.role, .caption),
+            ui.table(
+                table_part.columns,
+                app.table_rows.items.items.len,
+                .table_selection,
+                .table_sort,
+                tableCell,
+            ).set(.label, "Everything on this machine").set(.height, .grow),
+        });
+    }
+
     return area.mount(.{
         title,
         engine,
-        ui.label(ui.fmt("{d} containers, {d} running · {d} images · {d} volumes · {d} networks", .{
-            c.containers, c.running, c.images, c.volumes, c.networks,
-        })),
+        counts,
         // The map itself. `custom` hands a rect and the frame over, which
         // is how anything that is not a widget gets drawn, and it is
         // where the canvas takes its own input.
@@ -668,6 +703,9 @@ pub fn build(app: *App, f: *zui.Ui.Frame) !void {
     app.reconnect(f);
     app.followEngine(f);
     app.saveSettings(f);
+    app.chooseView();
+    app.refreshRows();
+    app.syncSelection();
     // The table has to exist before the screen is built, because the
     // palette's rows point at it.
     app.buildCommands();
@@ -718,6 +756,7 @@ fn buildCommands(app: *App) void {
     const acts = commands.table(.{
         .engine_up = app.engine.up,
         .panel_open = app.panel_open,
+        .showing_table = app.show_table,
     }, &app.actions);
     _ = commands.paletteItems(acts, &app.palette_items);
     app.action_count = acts.len;
@@ -743,6 +782,12 @@ fn runCommands(app: *App, f: *zui.Ui.Frame) !void {
             },
             .refresh => app.relist(),
             .toggle_panel => app.panel_open = !app.panel_open,
+            .toggle_view => {
+                app.show_table = !app.show_table;
+                // Chosen now, so the app stops deciding for them.
+                app.view_chosen = true;
+                app.table_by_default = false;
+            },
             .open_palette => app.palette_open = true,
             .quit => f.closeWindow(),
         }
@@ -892,4 +937,79 @@ pub fn relayout(app: *App) void {
     app.placement = next;
     app.view.hover = null;
     app.view.hovered_link = null;
+}
+
+/// One cell of the table.
+fn tableCell(app: *const App, ui: *Ui, row: usize, column: usize) Ui.Node {
+    const g = app.snapshot() orelse return ui.label("").node();
+    if (row >= app.table_rows.items.items.len) return ui.label("").node();
+    const r = app.table_rows.items.items[row];
+    if (r.node >= g.nodes.items.len) return ui.label("").node();
+
+    // No colour here, unlike the map. A screen function describes and
+    // has no frame, so it cannot read the theme, and a hard-coded red
+    // would be the one colour in the app that ignores the theme. The
+    // word says the status and the column sorts by how bad it is,
+    // which is what a table is for.
+    return ui.label(table_part.cellText(ui, g, r, column)).node();
+}
+
+/// Why the table is open, when it opened itself.
+fn tableNote(app: *const App) []const u8 {
+    if (!app.table_by_default) return "Every node, sortable by any column.";
+    return "This machine has more on it than the map can show clearly, so the table is open instead. Ctrl+M for the map.";
+}
+
+/// Keeps the table's rows in step with the snapshot and the sort.
+fn refreshRows(app: *App) void {
+    const g = app.snapshot() orelse return;
+    if (table_part.current(&app.table_rows, g, app.table_sort)) return;
+    const next = table_part.build(app.gpa, g, app.table_sort) catch return;
+    app.table_rows.deinit(app.gpa);
+    app.table_rows = next;
+    if (app.table_selection.at >= next.items.items.len) {
+        app.table_selection = .{};
+    }
+}
+
+/// The map and the table show the same snapshot, so picking in one
+/// picks in the other: a row and a box are two views of one node, and
+/// a panel that disagreed with the view beside it would be a bug
+/// somebody would have to learn to live with.
+fn syncSelection(app: *App) void {
+    const g = app.snapshot() orelse return;
+    const p = if (app.placement) |*it| it else return;
+
+    if (app.show_table) {
+        if (app.table_selection.at >= app.table_rows.items.items.len) return;
+        const node = app.table_rows.items.items[app.table_selection.at].node;
+        app.view.selected = p.boxOfNode(node);
+        return;
+    }
+
+    const box = app.view.selected orelse return;
+    if (box >= p.boxes.items.len) return;
+    const node = p.boxes.items[box].node;
+    for (app.table_rows.items.items, 0..) |row, i| {
+        if (row.node == node) {
+            app.table_selection = .{ .at = i, .anchor = i };
+            return;
+        }
+    }
+    _ = g;
+}
+
+/// Opens the table instead of the map when the map would be a wall.
+///
+/// Once only, and only if nobody has chosen a view yet: an app that
+/// kept overriding the view somebody picked would be worse than one
+/// that never helped.
+fn chooseView(app: *App) void {
+    if (app.view_chosen) return;
+    const g = app.snapshot() orelse return;
+    app.view_chosen = true;
+    if (g.liveNodes() > table_part.too_many_to_draw) {
+        app.show_table = true;
+        app.table_by_default = true;
+    }
 }

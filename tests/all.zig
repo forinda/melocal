@@ -36,4 +36,5 @@ test {
     _ = @import("view/parts/canvas.zig");
     _ = @import("view/parts/layout.zig");
     _ = @import("view/parts/status.zig");
+    _ = @import("view/parts/table.zig");
 }
