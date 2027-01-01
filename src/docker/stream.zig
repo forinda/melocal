@@ -81,23 +81,27 @@ pub const Body = struct {
         s.chunks.deinit(s.gpa);
     }
 
-    /// Reads whatever has arrived into the chunk decoder. Returns false
-    /// once the engine has hung up.
+    /// Reads once into the chunk decoder. Returns false once the engine
+    /// has hung up.
     ///
     /// Only call it when the frame says the socket is readable: the
     /// socket is blocking, so reading an idle one would stall the frame.
+    ///
+    /// Exactly one read, never a loop until the socket runs dry. The
+    /// socket is blocking and `watchFd` is level-triggered, so anything
+    /// left over brings the next frame straight back here. Looping would
+    /// mean that a container logging faster than it is read keeps the
+    /// buffer full, so the read after it blocks with no data left to
+    /// return, and the window stops until the container goes quiet.
     pub fn fill(s: *Body) !bool {
-        while (true) {
-            var buf: [16 << 10]u8 = undefined;
-            const n = try readSome(s.socket, s.io, &buf);
-            if (n == 0) {
-                s.ended = true;
-                return false;
-            }
-            try s.chunks.push(s.gpa, buf[0..n]);
-            // A short read means the socket is drained for now.
-            if (n < buf.len) return true;
+        var buf: [16 << 10]u8 = undefined;
+        const n = try readSome(s.socket, s.io, &buf);
+        if (n == 0) {
+            s.ended = true;
+            return false;
         }
+        try s.chunks.push(s.gpa, buf[0..n]);
+        return true;
     }
 
     /// The next complete chunk payload, or null when more bytes are

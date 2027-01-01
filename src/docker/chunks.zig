@@ -26,6 +26,12 @@ pub const Chunks = struct {
     done: bool = false,
 
     pub const max_chunk = 1 << 20;
+    /// The longest a chunk's length line may be before it is refused.
+    /// max_chunk needs five hex digits, and Docker sends no chunk
+    /// extensions, so this is already generous. Without it, bytes with
+    /// no CRLF in them grow the buffer without limit: the decoder would
+    /// keep waiting for the end of a header line that never comes.
+    pub const max_header = 64;
 
     pub fn deinit(c: *Chunks, gpa: std.mem.Allocator) void {
         c.buf.deinit(gpa);
@@ -45,7 +51,10 @@ pub const Chunks = struct {
 
             if (c.remaining == null) {
                 // A chunk starts with its length in hex, then CRLF.
-                const crlf = std.mem.indexOf(u8, c.buf.items, "\r\n") orelse return null;
+                const crlf = std.mem.indexOf(u8, c.buf.items, "\r\n") orelse {
+                    if (c.buf.items.len > max_header) return error.BadChunkHeader;
+                    return null;
+                };
                 const header = c.buf.items[0..crlf];
                 // A chunk extension follows a semicolon; Docker sends none.
                 const semi = std.mem.indexOfScalar(u8, header, ';') orelse header.len;
@@ -85,6 +94,31 @@ pub const Chunks = struct {
 };
 
 const testing = std.testing;
+
+test "bytes with no chunk header in them do not grow the buffer forever" {
+    const gpa = testing.allocator;
+    var chunks: Chunks = .{};
+    defer chunks.deinit(gpa);
+
+    // An engine that is not speaking chunked, or a body read out of step
+    // with its framing. Waiting for a CRLF that never comes would hold
+    // every byte sent, for as long as it kept coming.
+    var junk: [Chunks.max_header + 1]u8 = undefined;
+    @memset(&junk, 'x');
+    try chunks.push(gpa, &junk);
+    try testing.expectError(error.BadChunkHeader, chunks.next(gpa));
+
+    // A header still arriving in pieces is not refused: only one longer
+    // than any real header is.
+    var slow: Chunks = .{};
+    defer slow.deinit(gpa);
+    // "hello world" is 11 bytes, 'b' in hex, and the header arrives
+    // split from the CRLF that ends it.
+    try slow.push(gpa, "b");
+    try testing.expectEqual(@as(?[]const u8, null), try slow.next(gpa));
+    try slow.push(gpa, "\r\nhello world\r\n");
+    try testing.expectEqualStrings("hello world", (try slow.next(gpa)).?);
+}
 
 test "a malformed chunk header is an error, not a wrong read" {
     const gpa = testing.allocator;
