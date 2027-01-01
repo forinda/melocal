@@ -1,0 +1,564 @@
+// SPDX-License-Identifier: MIT
+
+//! Laying the map out, and above all laying it out the same way twice.
+
+const std = @import("std");
+const testing = std.testing;
+const melocal = @import("melocal");
+
+const subject = melocal.view.layout;
+const Graph = melocal.graph.Graph;
+
+const ms = 1_000_000;
+
+/// Adds a node. `group` empty means it belongs to no project.
+fn add(g: *Graph, key: []const u8, kind: []const u8, group: []const u8, id: []const u8) !void {
+    try g.add(.{
+        .id = id,
+        .layout_key = key,
+        .engine = .docker,
+        .context = "local docker",
+        .kind = kind,
+        .name = key,
+        .group = if (group.len == 0) null else group,
+        .status = .ok,
+        .reason = "",
+        .labels = .{},
+    });
+}
+
+/// A machine: two Compose projects and some loose odds and ends.
+fn aMachine(g: *Graph, extra: usize) !void {
+    for (0..4) |i| {
+        var k: [32]u8 = undefined;
+        var id: [32]u8 = undefined;
+        try add(g, try std.fmt.bufPrint(&k, "shop/svc{d}", .{i}), "container", "shop", try std.fmt.bufPrint(&id, "c-shop-{d}", .{i}));
+    }
+    for (0..3) |i| {
+        var k: [32]u8 = undefined;
+        var id: [32]u8 = undefined;
+        try add(g, try std.fmt.bufPrint(&k, "blog/svc{d}", .{i}), "container", "blog", try std.fmt.bufPrint(&id, "c-blog-{d}", .{i}));
+    }
+    for (0..extra) |i| {
+        var k: [32]u8 = undefined;
+        var id: [32]u8 = undefined;
+        try add(g, try std.fmt.bufPrint(&k, "vol/v{d}", .{i}), "volume", "", try std.fmt.bufPrint(&id, "v-{d}", .{i}));
+    }
+}
+
+/// Where a key ended up, or null.
+fn posOf(p: *const subject.Placement, g: *const Graph, key: []const u8) ?[2]f32 {
+    for (p.boxes.items) |box| {
+        if (std.mem.eql(u8, g.nodes.items[box.node].layout_key, key)) return .{ box.x, box.y };
+    }
+    return null;
+}
+
+test "the same graph laid out twice gives the same positions" {
+    const gpa = testing.allocator;
+
+    var first_pos: std.ArrayList([2]f32) = .empty;
+    defer first_pos.deinit(gpa);
+
+    // Two separate runs, each from a memory that knows nothing, because
+    // "the same every time" has to hold on a cold start too: a map that
+    // only agrees with itself while the process lives is not stable, it
+    // is merely consistent.
+    for (0..2) |run| {
+        var g: Graph = .init(gpa);
+        defer g.deinit();
+        try aMachine(&g, 5);
+
+        var memory: subject.Memory = .init(gpa);
+        defer memory.deinit();
+        var p = try subject.place(gpa, &g, &memory);
+        defer p.deinit(gpa);
+
+        if (run == 0) {
+            for (p.boxes.items) |box| try first_pos.append(gpa, .{ box.x, box.y });
+        } else {
+            try testing.expectEqual(first_pos.items.len, p.boxes.items.len);
+            for (p.boxes.items, first_pos.items) |box, was| {
+                try testing.expectEqual(was[0], box.x);
+                try testing.expectEqual(was[1], box.y);
+            }
+        }
+    }
+}
+
+test "a node replaced by one with the same layout key does not move" {
+    const gpa = testing.allocator;
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+
+    var before: [2]f32 = undefined;
+    {
+        var g: Graph = .init(gpa);
+        defer g.deinit();
+        try aMachine(&g, 5);
+        var p = try subject.place(gpa, &g, &memory);
+        defer p.deinit(gpa);
+        before = posOf(&p, &g, "shop/svc2").?;
+    }
+
+    // The container is recreated: a new id, the same layout key. This is
+    // the whole reason layout keys exist, so it is asserted directly
+    // rather than inferred from the map looking similar.
+    {
+        var g: Graph = .init(gpa);
+        defer g.deinit();
+        for (0..4) |i| {
+            var k: [32]u8 = undefined;
+            var id: [32]u8 = undefined;
+            try add(&g, try std.fmt.bufPrint(&k, "shop/svc{d}", .{i}), "container", "shop", try std.fmt.bufPrint(&id, "RECREATED-{d}", .{i}));
+        }
+        for (0..3) |i| {
+            var k: [32]u8 = undefined;
+            var id: [32]u8 = undefined;
+            try add(&g, try std.fmt.bufPrint(&k, "blog/svc{d}", .{i}), "container", "blog", try std.fmt.bufPrint(&id, "c-blog-{d}", .{i}));
+        }
+        for (0..5) |i| {
+            var k: [32]u8 = undefined;
+            var id: [32]u8 = undefined;
+            try add(&g, try std.fmt.bufPrint(&k, "vol/v{d}", .{i}), "volume", "", try std.fmt.bufPrint(&id, "v-{d}", .{i}));
+        }
+
+        var p = try subject.place(gpa, &g, &memory);
+        defer p.deinit(gpa);
+        const after = posOf(&p, &g, "shop/svc2").?;
+        try testing.expectEqual(before[0], after[0]);
+        try testing.expectEqual(before[1], after[1]);
+    }
+}
+
+test "adding one node leaves the arrangement inside every group untouched" {
+    const gpa = testing.allocator;
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+
+    var keys: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (keys.items) |k| gpa.free(k);
+        keys.deinit(gpa);
+    }
+    // Each node's offset from the corner of its own group, which is
+    // what "kept still" has to mean here. A group that gains a node
+    // gets taller, and the groups stacked below it move down by that
+    // much; what must never happen is the nodes being rearranged.
+    var was: std.ArrayList([2]f32) = .empty;
+    defer was.deinit(gpa);
+
+    {
+        var g: Graph = .init(gpa);
+        defer g.deinit();
+        try aMachine(&g, 20);
+        var p = try subject.place(gpa, &g, &memory);
+        defer p.deinit(gpa);
+        for (p.boxes.items) |box| {
+            try keys.append(gpa, try gpa.dupe(u8, g.nodes.items[box.node].layout_key));
+            try was.append(gpa, relative(&p, &g, box));
+        }
+    }
+
+    {
+        var g: Graph = .init(gpa);
+        defer g.deinit();
+        try aMachine(&g, 20);
+        try add(&g, "shop/brand-new", "container", "shop", "c-new");
+
+        var p = try subject.place(gpa, &g, &memory);
+        defer p.deinit(gpa);
+
+        for (keys.items, was.items) |key, old| {
+            const box = boxFor(&p, &g, key) orelse return error.NodeVanished;
+            const now = relative(&p, &g, box);
+            try testing.expectEqual(old[0], now[0]);
+            try testing.expectEqual(old[1], now[1]);
+        }
+
+        const fresh = boxFor(&p, &g, "shop/brand-new") orelse return error.NotPlaced;
+        // And it went somewhere of its own rather than on top of
+        // anything.
+        for (p.boxes.items) |other| {
+            if (other.x == fresh.x and other.y == fresh.y) {
+                try testing.expectEqualStrings("shop/brand-new", g.nodes.items[other.node].layout_key);
+            }
+        }
+    }
+}
+
+test "adding a node to one project does not move the nodes of another" {
+    const gpa = testing.allocator;
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+
+    // "blog" sorts before "shop", so it is laid out above it: a project
+    // growing must not disturb what is already on the map above it.
+    var before: [2]f32 = undefined;
+    {
+        var g: Graph = .init(gpa);
+        defer g.deinit();
+        try aMachine(&g, 8);
+        var p = try subject.place(gpa, &g, &memory);
+        defer p.deinit(gpa);
+        before = posOf(&p, &g, "blog/svc1").?;
+    }
+    {
+        var g: Graph = .init(gpa);
+        defer g.deinit();
+        try aMachine(&g, 8);
+        try add(&g, "shop/brand-new", "container", "shop", "c-new");
+        var p = try subject.place(gpa, &g, &memory);
+        defer p.deinit(gpa);
+        const after = posOf(&p, &g, "blog/svc1").?;
+        try testing.expectEqual(before[0], after[0]);
+        try testing.expectEqual(before[1], after[1]);
+    }
+}
+
+test "a group only ever translates: its nodes keep their arrangement" {
+    const gpa = testing.allocator;
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+
+    var pairs: std.ArrayList([2]f32) = .empty;
+    defer pairs.deinit(gpa);
+
+    {
+        var g: Graph = .init(gpa);
+        defer g.deinit();
+        try aMachine(&g, 4);
+        var p = try subject.place(gpa, &g, &memory);
+        defer p.deinit(gpa);
+        for (p.boxes.items) |box| try pairs.append(gpa, relative(&p, &g, box));
+    }
+    {
+        var g: Graph = .init(gpa);
+        defer g.deinit();
+        try aMachine(&g, 4);
+        try add(&g, "shop/another", "container", "shop", "c-another");
+        try add(&g, "blog/another", "container", "blog", "c-another-b");
+        var p = try subject.place(gpa, &g, &memory);
+        defer p.deinit(gpa);
+
+        // Every offset that existed before still exists: two projects
+        // both grew, and still nothing inside either was rearranged.
+        for (pairs.items) |old| {
+            var found = false;
+            for (p.boxes.items) |box| {
+                const now = relative(&p, &g, box);
+                if (now[0] == old[0] and now[1] == old[1]) found = true;
+            }
+            try testing.expect(found);
+        }
+    }
+}
+
+/// A box's offset from the corner of the group it is drawn in, or from
+/// the map's corner when it belongs to no group.
+fn relative(p: *const subject.Placement, g: *const Graph, box: subject.Box) [2]f32 {
+    const area = g.nodes.items[box.node].group orelse {
+        const loose = p.loose.?;
+        return .{ box.x - loose.x, box.y - loose.y };
+    };
+    for (p.groups.items) |group| {
+        if (std.mem.eql(u8, group.name, area)) return .{ box.x - group.x, box.y - group.y };
+    }
+    return .{ box.x, box.y };
+}
+
+fn boxFor(p: *const subject.Placement, g: *const Graph, key: []const u8) ?subject.Box {
+    for (p.boxes.items) |box| {
+        if (std.mem.eql(u8, g.nodes.items[box.node].layout_key, key)) return box;
+    }
+    return null;
+}
+
+test "removing one node leaves the arrangement inside every group untouched" {
+    const gpa = testing.allocator;
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+
+    var was: std.ArrayList([2]f32) = .empty;
+    defer was.deinit(gpa);
+    var keys: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (keys.items) |k| gpa.free(k);
+        keys.deinit(gpa);
+    }
+
+    {
+        var g: Graph = .init(gpa);
+        defer g.deinit();
+        try aMachine(&g, 10);
+        var p = try subject.place(gpa, &g, &memory);
+        defer p.deinit(gpa);
+        for (p.boxes.items) |box| {
+            const key = g.nodes.items[box.node].layout_key;
+            if (std.mem.eql(u8, key, "shop/svc1")) continue;
+            try keys.append(gpa, try gpa.dupe(u8, key));
+            try was.append(gpa, .{ box.x, box.y });
+        }
+    }
+
+    {
+        var g: Graph = .init(gpa);
+        defer g.deinit();
+        try aMachine(&g, 10);
+        g.remove("c-shop-1");
+
+        var p = try subject.place(gpa, &g, &memory);
+        defer p.deinit(gpa);
+        for (keys.items, was.items) |key, old| {
+            const now = posOf(&p, &g, key) orelse return error.NodeVanished;
+            // Nothing moves at all here: a group never shrinks, so
+            // removing a node leaves even the absolute positions alone.
+            try testing.expectEqual(old[0], now[0]);
+            try testing.expectEqual(old[1], now[1]);
+        }
+    }
+}
+
+test "a container that comes back goes back where it was" {
+    const gpa = testing.allocator;
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+
+    var before: [2]f32 = undefined;
+    {
+        var g: Graph = .init(gpa);
+        defer g.deinit();
+        try aMachine(&g, 6);
+        var p = try subject.place(gpa, &g, &memory);
+        defer p.deinit(gpa);
+        before = posOf(&p, &g, "shop/svc1").?;
+    }
+    // Gone.
+    {
+        var g: Graph = .init(gpa);
+        defer g.deinit();
+        try aMachine(&g, 6);
+        g.remove("c-shop-1");
+        var p = try subject.place(gpa, &g, &memory);
+        defer p.deinit(gpa);
+        try testing.expectEqual(@as(?[2]f32, null), posOf(&p, &g, "shop/svc1"));
+    }
+    // And back: its slot was freed for a newcomer but never given away,
+    // so restarting a container does not move it.
+    {
+        var g: Graph = .init(gpa);
+        defer g.deinit();
+        try aMachine(&g, 6);
+        var p = try subject.place(gpa, &g, &memory);
+        defer p.deinit(gpa);
+        const after = posOf(&p, &g, "shop/svc1").?;
+        try testing.expectEqual(before[0], after[0]);
+        try testing.expectEqual(before[1], after[1]);
+    }
+}
+
+test "each project is a box, and its nodes are inside it" {
+    const gpa = testing.allocator;
+    var g: Graph = .init(gpa);
+    defer g.deinit();
+    try aMachine(&g, 4);
+
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var p = try subject.place(gpa, &g, &memory);
+    defer p.deinit(gpa);
+
+    try testing.expectEqual(@as(usize, 2), p.groups.items.len);
+
+    for (p.groups.items) |group| {
+        var inside: usize = 0;
+        for (p.boxes.items) |box| {
+            const node = g.nodes.items[box.node];
+            const area = node.group orelse continue;
+            if (!std.mem.eql(u8, area, group.name)) continue;
+            inside += 1;
+            // Drawn within the box that says it belongs to the project.
+            try testing.expect(box.x >= group.x);
+            try testing.expect(box.y >= group.y);
+            try testing.expect(box.x + box.w <= group.x + group.w);
+            try testing.expect(box.y + box.h <= group.y + group.h);
+        }
+        try testing.expect(inside > 0);
+    }
+
+    // The groups do not sit on top of one another.
+    for (p.groups.items, 0..) |a, i| {
+        for (p.groups.items[i + 1 ..]) |b| {
+            const apart = a.y + a.h <= b.y or b.y + b.h <= a.y or
+                a.x + a.w <= b.x or b.x + b.w <= a.x;
+            try testing.expect(apart);
+        }
+    }
+}
+
+test "loose nodes get no box drawn round them" {
+    const gpa = testing.allocator;
+    var g: Graph = .init(gpa);
+    defer g.deinit();
+    // Volumes belonging to no project. A box round them would say they
+    // belonged together, which is a claim about the machine that is not
+    // true.
+    for (0..5) |i| {
+        var k: [32]u8 = undefined;
+        var id: [32]u8 = undefined;
+        try add(&g, try std.fmt.bufPrint(&k, "vol/v{d}", .{i}), "volume", "", try std.fmt.bufPrint(&id, "v-{d}", .{i}));
+    }
+
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var p = try subject.place(gpa, &g, &memory);
+    defer p.deinit(gpa);
+
+    try testing.expectEqual(@as(usize, 0), p.groups.items.len);
+    try testing.expectEqual(@as(usize, 5), p.boxes.items.len);
+}
+
+test "a port is left of the container, which is left of its image" {
+    const gpa = testing.allocator;
+    var g: Graph = .init(gpa);
+    defer g.deinit();
+    try add(&g, "p/8080", "port", "shop", "port:8080");
+    try add(&g, "shop/web", "container", "shop", "c-web");
+    try add(&g, "n/front", "network", "shop", "net:front");
+    try add(&g, "i/nginx", "image", "shop", "img:nginx");
+
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var p = try subject.place(gpa, &g, &memory);
+    defer p.deinit(gpa);
+
+    // Reading left to right from the outside world inward is the one
+    // thing the column order is for.
+    const port = posOf(&p, &g, "p/8080").?;
+    const web = posOf(&p, &g, "shop/web").?;
+    const net = posOf(&p, &g, "n/front").?;
+    const img = posOf(&p, &g, "i/nginx").?;
+    try testing.expect(port[0] < web[0]);
+    try testing.expect(web[0] < net[0]);
+    try testing.expect(net[0] < img[0]);
+}
+
+test "a cycle lays out without hanging" {
+    const gpa = testing.allocator;
+    var g: Graph = .init(gpa);
+    defer g.deinit();
+    for (0..3) |i| {
+        var k: [32]u8 = undefined;
+        var id: [32]u8 = undefined;
+        try add(&g, try std.fmt.bufPrint(&k, "ring/{d}", .{i}), "container", "ring", try std.fmt.bufPrint(&id, "c{d}", .{i}));
+    }
+    // a calls b calls c calls a. A layout that walked the edges looking
+    // for a depth would go round for ever here; this one reads the kind
+    // and never follows an edge at all, which is the dull version the
+    // issue asked for and is why this test is cheap.
+    for ([_][2][]const u8{ .{ "c0", "c1" }, .{ "c1", "c2" }, .{ "c2", "c0" } }) |pair| {
+        try g.link(.{
+            .from = pair[0],
+            .to = pair[1],
+            .kind = .calls,
+            .confidence = .inferred,
+            .evidence = "made up for the test",
+        });
+    }
+
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var p = try subject.place(gpa, &g, &memory);
+    defer p.deinit(gpa);
+    try testing.expectEqual(@as(usize, 3), p.boxes.items.len);
+}
+
+test "a node with no edges at all is still placed" {
+    const gpa = testing.allocator;
+    var g: Graph = .init(gpa);
+    defer g.deinit();
+    try add(&g, "alone", "container", "", "only");
+
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var p = try subject.place(gpa, &g, &memory);
+    defer p.deinit(gpa);
+    try testing.expectEqual(@as(usize, 1), p.boxes.items.len);
+    try testing.expect(p.bounds.w > 0);
+    try testing.expect(p.bounds.h > 0);
+}
+
+test "an empty graph lays out to nothing, without dividing by zero" {
+    const gpa = testing.allocator;
+    var g: Graph = .init(gpa);
+    defer g.deinit();
+
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var p = try subject.place(gpa, &g, &memory);
+    defer p.deinit(gpa);
+    try testing.expectEqual(@as(usize, 0), p.boxes.items.len);
+    try testing.expectEqual(@as(usize, 0), p.groups.items.len);
+    try testing.expectEqual(@as(?usize, null), p.hit(0, 0));
+}
+
+test "five hundred nodes lay out inside a frame" {
+    const gpa = testing.allocator;
+    var g: Graph = .init(gpa);
+    defer g.deinit();
+
+    // A machine far past anything real: 500 nodes across 20 projects.
+    for (0..500) |i| {
+        var k: [48]u8 = undefined;
+        var id: [48]u8 = undefined;
+        var group: [16]u8 = undefined;
+        const kind = switch (i % 4) {
+            0 => "container",
+            1 => "volume",
+            2 => "network",
+            else => "image",
+        };
+        try add(
+            &g,
+            try std.fmt.bufPrint(&k, "proj{d}/thing{d}", .{ i % 20, i }),
+            kind,
+            try std.fmt.bufPrint(&group, "proj{d}", .{i % 20}),
+            try std.fmt.bufPrint(&id, "n-{d}", .{i}),
+        );
+    }
+
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+
+    const started = std.Io.Clock.awake.now(testing.io).nanoseconds;
+    var p = try subject.place(gpa, &g, &memory);
+    defer p.deinit(gpa);
+    const cold_ns: u64 = @intCast(std.Io.Clock.awake.now(testing.io).nanoseconds - started);
+
+    try testing.expectEqual(@as(usize, 500), p.boxes.items.len);
+
+    // Again, with everything remembered: this is the one that happens in
+    // practice, since a relist is mostly the same machine as last time.
+    const warm_started = std.Io.Clock.awake.now(testing.io).nanoseconds;
+    var p2 = try subject.place(gpa, &g, &memory);
+    defer p2.deinit(gpa);
+    const warm_ns: u64 = @intCast(std.Io.Clock.awake.now(testing.io).nanoseconds - warm_started);
+
+    // One frame at 60Hz is 16.6 ms, and the frame has to draw as well,
+    // so laying out has to fit inside one with room to spare.
+    //
+    // Measured in the mode that ships. A Debug build runs this through
+    // the testing allocator's safety checks, which cost more than the
+    // algorithm does and would make a tight budget here a test of the
+    // allocator rather than of the layout.
+    const release = @import("builtin").mode != .debug;
+    const budget: u64 = if (release) 4 * ms else 60 * ms;
+    std.debug.print("\n    [#22] 500 nodes, {s}: cold {d:.2} ms, warm {d:.2} ms (budget {d} ms)\n", .{
+        @tagName(@import("builtin").mode),
+        @as(f64, @floatFromInt(cold_ns)) / 1e6,
+        @as(f64, @floatFromInt(warm_ns)) / 1e6,
+        budget / ms,
+    });
+    try testing.expect(cold_ns < budget);
+    try testing.expect(warm_ns < budget);
+}

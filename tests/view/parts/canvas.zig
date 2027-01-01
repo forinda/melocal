@@ -37,7 +37,9 @@ test "an empty graph places nothing and hits nothing" {
     var g: Graph = .init(gpa);
     defer g.deinit();
 
-    var p = try subject.place(gpa, &g);
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var p = try subject.place(gpa, &g, &memory);
     defer p.deinit(gpa);
 
     try testing.expectEqual(@as(usize, 0), p.boxes.items.len);
@@ -52,7 +54,9 @@ test "every node is placed, once, inside the bounds it reports" {
     defer g.deinit();
     try someNodes(&g, 40);
 
-    var p = try subject.place(gpa, &g);
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var p = try subject.place(gpa, &g, &memory);
     defer p.deinit(gpa);
 
     try testing.expectEqual(@as(usize, 40), p.boxes.items.len);
@@ -79,7 +83,9 @@ test "the placement carries the snapshot it was built for" {
     g.seq = 7;
     try someNodes(&g, 3);
 
-    var p = try subject.place(gpa, &g);
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var p = try subject.place(gpa, &g, &memory);
     defer p.deinit(gpa);
     try testing.expectEqual(@as(u64, 7), p.seq);
 }
@@ -94,7 +100,9 @@ test "a hole in the graph is not placed" {
     // placement has to skip it rather than place a blank box.
     g.remove("container:2");
 
-    var p = try subject.place(gpa, &g);
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var p = try subject.place(gpa, &g, &memory);
     defer p.deinit(gpa);
 
     try testing.expectEqual(@as(usize, 4), p.boxes.items.len);
@@ -107,7 +115,9 @@ test "every placed box is found by a hit at its own centre" {
     defer g.deinit();
     try someNodes(&g, 60);
 
-    var p = try subject.place(gpa, &g);
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var p = try subject.place(gpa, &g, &memory);
     defer p.deinit(gpa);
 
     // The index is the point of the grid, so it must agree with the
@@ -124,7 +134,9 @@ test "the gaps between boxes hit nothing" {
     defer g.deinit();
     try someNodes(&g, 30);
 
-    var p = try subject.place(gpa, &g);
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var p = try subject.place(gpa, &g, &memory);
     defer p.deinit(gpa);
 
     for (p.boxes.items) |box| {
@@ -144,7 +156,9 @@ test "the index agrees with scanning every box, which is what it replaces" {
     defer g.deinit();
     try someNodes(&g, 120);
 
-    var p = try subject.place(gpa, &g);
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var p = try subject.place(gpa, &g, &memory);
     defer p.deinit(gpa);
 
     // The grid exists so a hit-test does not scan everything. That is
@@ -172,7 +186,9 @@ test "a cell holds a handful of boxes, not all of them" {
     defer g.deinit();
     try someNodes(&g, 400);
 
-    var p = try subject.place(gpa, &g);
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var p = try subject.place(gpa, &g, &memory);
     defer p.deinit(gpa);
 
     // What "without scanning every node" means in practice: no cell
@@ -228,7 +244,9 @@ test "the graph cannot be pushed off-screen" {
     defer g.deinit();
     try someNodes(&g, 20);
 
-    var p = try subject.place(gpa, &g);
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var p = try subject.place(gpa, &g, &memory);
     defer p.deinit(gpa);
 
     // Shoved hard in every direction, the graph still overlaps the view,
@@ -275,7 +293,9 @@ fn fitsOnScreen(count: usize, scale: f32) !void {
     defer g.deinit();
     try someNodes(&g, count);
 
-    var p = try subject.place(gpa, &g);
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var p = try subject.place(gpa, &g, &memory);
     defer p.deinit(gpa);
 
     // The canvas in a default window, less the side panel, in pixels:
@@ -308,7 +328,9 @@ test "fit-to-view on an empty graph does not divide by zero" {
     var g: Graph = .init(gpa);
     defer g.deinit();
 
-    var p = try subject.place(gpa, &g);
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var p = try subject.place(gpa, &g, &memory);
     defer p.deinit(gpa);
 
     var v: subject.View = .{ .selected = 3 };
@@ -341,7 +363,9 @@ test "a point in the view finds the node drawn under it, at either scale" {
     defer g.deinit();
     try someNodes(&g, 25);
 
-    var p = try subject.place(gpa, &g);
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var p = try subject.place(gpa, &g, &memory);
     defer p.deinit(gpa);
 
     // A click arrives in pixels and has to come back to the right node
@@ -371,22 +395,44 @@ test "an arrow goes where it points" {
     defer g.deinit();
     try someNodes(&g, 25);
 
-    var p = try subject.place(gpa, &g);
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var p = try subject.place(gpa, &g, &memory);
     defer p.deinit(gpa);
 
-    // From anywhere, right then left comes back, and the step right
-    // really is to the right.
+    // The step really is in the direction asked for. That is the whole
+    // promise: right goes right.
     for (p.boxes.items, 0..) |box, i| {
-        if (subject.nearestIn(&p, i, .right)) |r| {
-            try testing.expect(p.boxes.items[r].x > box.x);
-            // Coming back lands where it started: the two directions
-            // agree, which is what makes the keys usable.
-            try testing.expectEqual(@as(?usize, i), subject.nearestIn(&p, r, .left));
-        }
-        if (subject.nearestIn(&p, i, .down)) |d| {
-            try testing.expect(p.boxes.items[d].y > box.y);
-        }
+        if (subject.nearestIn(&p, i, .right)) |r| try testing.expect(p.boxes.items[r].x > box.x);
+        if (subject.nearestIn(&p, i, .left)) |l| try testing.expect(p.boxes.items[l].x < box.x);
+        if (subject.nearestIn(&p, i, .down)) |d| try testing.expect(p.boxes.items[d].y > box.y);
+        if (subject.nearestIn(&p, i, .up)) |u| try testing.expect(p.boxes.items[u].y < box.y);
     }
+}
+
+test "right then left comes back, where there is a full column to come back to" {
+    const gpa = testing.allocator;
+    var g: Graph = .init(gpa);
+    defer g.deinit();
+    // Two full columns, so every row has a node in both: the ragged
+    // last column of an odd count is the one case where coming back
+    // lands somewhere else, and that is how every grid behaves at an
+    // edge rather than a fault worth pinning.
+    try someNodes(&g, 2 * subject.max_rows);
+
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var p = try subject.place(gpa, &g, &memory);
+    defer p.deinit(gpa);
+
+    var went_and_came_back: usize = 0;
+    for (p.boxes.items, 0..) |_, i| {
+        const r = subject.nearestIn(&p, i, .right) orelse continue;
+        try testing.expectEqual(@as(?usize, i), subject.nearestIn(&p, r, .left));
+        went_and_came_back += 1;
+    }
+    // And it really did go somewhere, rather than the loop being empty.
+    try testing.expectEqual(subject.max_rows, went_and_came_back);
 }
 
 test "an arrow at the edge of the map stops rather than wrapping" {
@@ -395,7 +441,9 @@ test "an arrow at the edge of the map stops rather than wrapping" {
     defer g.deinit();
     try someNodes(&g, 9);
 
-    var p = try subject.place(gpa, &g);
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var p = try subject.place(gpa, &g, &memory);
     defer p.deinit(gpa);
 
     // The first box is the top left, so there is nothing left of or
@@ -410,7 +458,9 @@ test "an arrow on an empty or missing node is not a crash" {
     var g: Graph = .init(gpa);
     defer g.deinit();
 
-    var p = try subject.place(gpa, &g);
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var p = try subject.place(gpa, &g, &memory);
     defer p.deinit(gpa);
 
     try testing.expectEqual(@as(?usize, null), subject.nearestIn(&p, 0, .right));
@@ -434,7 +484,9 @@ test "following a link lands on the other end of one" {
         .evidence = "made up for the test",
     });
 
-    var p = try subject.place(gpa, &g);
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var p = try subject.place(gpa, &g, &memory);
     defer p.deinit(gpa);
 
     const from = for (p.boxes.items, 0..) |box, i| {
@@ -463,7 +515,9 @@ test "a node with no links stays put when a link is followed" {
         .evidence = "made up for the test",
     });
 
-    var p = try subject.place(gpa, &g);
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var p = try subject.place(gpa, &g, &memory);
     defer p.deinit(gpa);
 
     const lonely = for (p.boxes.items, 0..) |box, i| {
@@ -487,7 +541,9 @@ test "following links from one node goes round rather than stopping" {
         });
     }
 
-    var p = try subject.place(gpa, &g);
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var p = try subject.place(gpa, &g, &memory);
     defer p.deinit(gpa);
 
     const hub = for (p.boxes.items, 0..) |box, i| {

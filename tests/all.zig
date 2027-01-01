@@ -34,4 +34,5 @@ test {
     _ = @import("view/App.zig");
     _ = @import("view/commands.zig");
     _ = @import("view/parts/canvas.zig");
+    _ = @import("view/parts/layout.zig");
 }

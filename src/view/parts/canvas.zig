@@ -28,9 +28,22 @@ const zui = @import("zui");
 const App = @import("../App.zig");
 const Graph = @import("../../graph/Graph.zig");
 const links = @import("links.zig");
+const layout = @import("layout.zig");
 
 const Ui = zui.builder.Ui(App);
 const Rect = zui.DrawList.Rect;
+
+/// Laying out is its own job, in its own file; this one is the surface
+/// that what it produces is drawn on.
+pub const Box = layout.Box;
+pub const Placement = layout.Placement;
+pub const place = layout.place;
+pub const Memory = layout.Memory;
+pub const node_w = layout.node_w;
+pub const node_h = layout.node_h;
+pub const gap_x = layout.gap_x;
+pub const gap_y = layout.gap_y;
+pub const max_rows = layout.max_rows;
 const Point = zui.Event.Point;
 /// A widget id. zui keeps the type unexported, so it is named here by
 /// what its own function returns rather than by its path.
@@ -50,139 +63,6 @@ pub const keep_visible = 0.25;
 /// picture of a machine running that much, and `f` is how you get back.
 pub const min_zoom = 0.05;
 pub const max_zoom = 4.0;
-
-/// A placed node, in document units.
-pub const Box = struct {
-    /// Its index in the graph's `nodes`.
-    node: usize,
-    x: f32,
-    y: f32,
-    w: f32,
-    h: f32,
-
-    pub fn holds(b: Box, x: f32, y: f32) bool {
-        return x >= b.x and x < b.x + b.w and y >= b.y and y < b.y + b.h;
-    }
-};
-
-pub const node_w = 150;
-pub const node_h = 48;
-pub const gap_x = 40;
-pub const gap_y = 36;
-
-/// Where everything is, and what is where.
-///
-/// Rebuilt when the snapshot changes, not every frame: panning over a
-/// still map must not recompute it.
-pub const Placement = struct {
-    /// Which snapshot this was built for, so a stale one is noticed.
-    seq: u64 = 0,
-    boxes: std.ArrayList(Box) = .empty,
-    /// The grid, as a list of box indices per cell.
-    cells: std.ArrayList(std.ArrayList(u32)) = .empty,
-    cols: usize = 0,
-    rows: usize = 0,
-    bounds: Rect = .{ .x = 0, .y = 0, .w = 0, .h = 0 },
-
-    pub fn deinit(p: *Placement, gpa: std.mem.Allocator) void {
-        for (p.cells.items) |*cell| cell.deinit(gpa);
-        p.cells.deinit(gpa);
-        p.boxes.deinit(gpa);
-        p.* = .{};
-    }
-
-    /// The cell size: one node box plus its gap, so a box touches at most
-    /// four cells and a lookup reads a handful of them.
-    pub const cell_w = node_w + gap_x;
-    pub const cell_h = node_h + gap_y;
-
-    /// The boxes in the cell a point falls in, or nothing.
-    ///
-    /// This is the point of the grid: a machine with four hundred nodes
-    /// is as cheap to hit-test as one with four.
-    pub fn at(p: *const Placement, x: f32, y: f32) []const u32 {
-        if (p.cols == 0 or p.rows == 0) return &.{};
-        if (x < p.bounds.x or y < p.bounds.y) return &.{};
-        const cx: usize = @intFromFloat(@max(0, (x - p.bounds.x) / cell_w));
-        const cy: usize = @intFromFloat(@max(0, (y - p.bounds.y) / cell_h));
-        if (cx >= p.cols or cy >= p.rows) return &.{};
-        return p.cells.items[cy * p.cols + cx].items;
-    }
-
-    /// What is under a point, or null.
-    pub fn hit(p: *const Placement, x: f32, y: f32) ?usize {
-        // A box can overlap the cell beside or above it, so the
-        // neighbours are looked at too — still a constant number of
-        // cells, never the whole graph.
-        var dy: i32 = -1;
-        while (dy <= 0) : (dy += 1) {
-            var dx: i32 = -1;
-            while (dx <= 0) : (dx += 1) {
-                const nx = x + @as(f32, @floatFromInt(dx)) * cell_w;
-                const ny = y + @as(f32, @floatFromInt(dy)) * cell_h;
-                for (p.at(nx, ny)) |i| {
-                    if (p.boxes.items[i].holds(x, y)) return i;
-                }
-            }
-        }
-        return null;
-    }
-};
-
-/// Lays the graph out and indexes it.
-///
-/// A plain grid, in the order the graph holds, grouped so a Compose
-/// project's containers end up together. #22 owns a real layout and, more
-/// importantly, keeping it still as things come and go.
-pub fn place(gpa: std.mem.Allocator, g: *const Graph) !Placement {
-    var p: Placement = .{ .seq = g.seq };
-    errdefer p.deinit(gpa);
-
-    // Widest row of a square-ish block, so a map of four hundred nodes is
-    // not one long line.
-    var live: usize = 0;
-    for (g.nodes.items) |node| live += @intFromBool(node.id.len != 0);
-    if (live == 0) return p;
-
-    const across: usize = @max(1, std.math.sqrt(live));
-    var col: usize = 0;
-    var row: usize = 0;
-
-    for (g.nodes.items, 0..) |node, i| {
-        if (node.id.len == 0) continue;
-        try p.boxes.append(gpa, .{
-            .node = i,
-            .x = @floatFromInt(col * Placement.cell_w),
-            .y = @floatFromInt(row * Placement.cell_h),
-            .w = node_w,
-            .h = node_h,
-        });
-        col += 1;
-        if (col == across) {
-            col = 0;
-            row += 1;
-        }
-    }
-
-    p.bounds = .{
-        .x = 0,
-        .y = 0,
-        .w = @floatFromInt(@min(live, across) * Placement.cell_w),
-        .h = @floatFromInt((row + @intFromBool(col != 0)) * Placement.cell_h),
-    };
-
-    p.cols = @max(1, across);
-    p.rows = @max(1, row + 1);
-    try p.cells.ensureTotalCapacity(gpa, p.cols * p.rows);
-    for (0..p.cols * p.rows) |_| p.cells.appendAssumeCapacity(.empty);
-
-    for (p.boxes.items, 0..) |box, i| {
-        const cx: usize = @min(p.cols - 1, @as(usize, @intFromFloat(box.x / Placement.cell_w)));
-        const cy: usize = @min(p.rows - 1, @as(usize, @intFromFloat(box.y / Placement.cell_h)));
-        try p.cells.items[cy * p.cols + cx].append(gpa, @intCast(i));
-    }
-    return p;
-}
 
 /// Where the view is looking.
 pub const View = struct {
@@ -278,6 +158,11 @@ fn centre(v: *const View, rect: Rect, scale: f32, box: Box) zui.DrawList.Point {
     return .{ .x = r.x + r.w / 2, .y = r.y + r.h / 2 };
 }
 
+/// A box has to be at least this tall, in pixels, before its name is
+/// drawn, and this much taller again before the line under it is.
+pub const name_floor = 22;
+pub const caption_floor = 40;
+
 /// How far an arrow key pans, in document units.
 pub const key_pan = 80;
 /// What one wheel notch does to the zoom.
@@ -355,11 +240,13 @@ pub fn alongEdge(p: *const Placement, g: *const Graph, from: usize, after: ?usiz
     return first;
 }
 
+/// The box drawn for a node id, through the graph's own index.
+///
+/// Both lookups are a hash and an array read. Searching the boxes for
+/// the ends of every edge instead was most of what a frame cost.
 fn boxOfId(p: *const Placement, g: *const Graph, id: []const u8) ?usize {
-    for (p.boxes.items, 0..) |box, i| {
-        if (std.mem.eql(u8, g.nodes.items[box.node].id, id)) return i;
-    }
-    return null;
+    const node = g.by_id.get(id) orelse return null;
+    return p.boxOfNode(node);
 }
 
 /// Takes the canvas's input and draws it.
@@ -526,7 +413,38 @@ fn paint(
         return try describe(f, id, rect, "Nothing is running on this machine.");
     }
 
-    // Links first, so a box is drawn over them rather than under.
+    // The projects, under everything: a box round what belongs together,
+    // with its name on it. Plain for now; #23 decides what a group
+    // should actually look like.
+    const name_h = zui.widgets.controlHeight(f);
+    for (p.groups.items) |group| {
+        const r = toScreen(v, rect, f.scale, .{
+            .node = 0,
+            .x = group.x,
+            .y = group.y,
+            .w = group.w,
+            .h = group.h,
+        });
+        if (r.x + r.w < rect.x or r.y + r.h < rect.y or r.x > rect.x + rect.w or r.y > rect.y + rect.h) continue;
+        try f.draw(.{ .border = .{
+            .bounds = r,
+            .color = f.theme.colors.border,
+            .width = @max(1, f.scale),
+            .radius = .all(@max(2, 6 * f.scale)),
+        } });
+        // The name only where there is room for it to be read; a label
+        // drawn smaller than its own glyphs is noise, not information.
+        if (r.w > 60 * f.scale and r.h > name_h) {
+            try zui.widgets.labelDraw(f, .{
+                .x = r.x + 8 * f.scale,
+                .y = r.y + 4 * f.scale,
+                .w = r.w - 16 * f.scale,
+                .h = name_h,
+            }, group.name, .{ .role = .caption, .color = f.theme.colors.text_muted });
+        }
+    }
+
+    // Links next, so a box is drawn over them rather than under.
     for (g.edges.items) |edge| {
         const a = boxOfId(p, g, edge.from) orelse continue;
         const b = boxOfId(p, g, edge.to) orelse continue;
@@ -567,13 +485,20 @@ fn paint(
             } });
         }
 
-        if (r.h > 12 * f.scale) {
+        // Text is most of what a frame costs here, so none of it is
+        // drawn at a size it could not be read at: a name needs room
+        // for a line, and the second line needs room for two. Zoomed
+        // out the map is shapes and links, which is what it is for at
+        // that distance anyway.
+        if (r.h > name_floor * f.scale) {
             try zui.widgets.labelDraw(f, .{
                 .x = r.x + 6 * f.scale,
                 .y = r.y + 4 * f.scale,
                 .w = r.w - 12 * f.scale,
-                .h = r.h / 2,
+                .h = @min(r.h, name_floor * f.scale),
             }, node.name, .{ .color = f.theme.colors.text });
+        }
+        if (r.h > caption_floor * f.scale) {
             try zui.widgets.labelDraw(f, .{
                 .x = r.x + 6 * f.scale,
                 .y = r.y + r.h / 2,

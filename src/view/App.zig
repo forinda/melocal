@@ -141,6 +141,11 @@ graph: ?Graph = null,
 /// Built with the snapshot rather than every frame: panning over a still
 /// map must not lay it out again.
 placement: ?canvas_part.Placement = null,
+/// Where each layout key was put last time, so it goes back there (#22).
+///
+/// Outlives every snapshot, which is what stops one new container
+/// shuffling the rest of the map along.
+layout_memory: ?canvas_part.Memory = null,
 /// Where the map is being looked at from.
 view: canvas_part.View = .{},
 /// Which link the panel is showing, as an index into `graph.edges`.
@@ -266,6 +271,7 @@ pub fn deinit(app: *App) void {
     if (app.stream) |*stream| stream.close();
     if (app.graph) |*g| g.deinit();
     if (app.placement) |*p| p.deinit(app.gpa);
+    if (app.layout_memory) |*m| m.deinit();
     if (app.engine.len != 0 or app.engine.up) app.docker.deinit();
     app.* = undefined;
 }
@@ -371,7 +377,8 @@ pub fn relist(app: *App) void {
 
     // Laid out before the swap, so a failure here leaves the old
     // snapshot and its placement alone rather than half-replacing them.
-    const next_placement = canvas_part.place(app.gpa, &next) catch {
+    if (app.layout_memory == null) app.layout_memory = .init(app.gpa);
+    const next_placement = canvas_part.place(app.gpa, &next, &app.layout_memory.?) catch {
         next.deinit();
         return;
     };
