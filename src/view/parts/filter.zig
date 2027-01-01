@@ -412,12 +412,21 @@ pub fn with(buf: []u8, q: *const Query, field: Field, value: []const u8) []const
         return buf[0..keep];
     }
     const prefix = prefixOf(field);
+    // Never `catch rest`: `rest` points into `rest_buf`, which is
+    // this function's own stack, so returning it hands the caller a
+    // slice of a frame that no longer exists. On overflow the
+    // remainder is copied into the caller's buffer instead, which
+    // drops the new term and keeps what was already there.
     return std.fmt.bufPrint(buf, "{s}{s}{s}{s}", .{
         rest,
         if (rest.len == 0) "" else " ",
         prefix,
         value,
-    }) catch rest;
+    }) catch {
+        const keep = @min(rest.len, buf.len);
+        @memcpy(buf[0..keep], rest[0..keep]);
+        return buf[0..keep];
+    };
 }
 
 /// What `field` is currently set to in a query, or "" for nothing.
@@ -458,6 +467,9 @@ pub const Choices = struct {
     ready: bool = false,
 
     pub fn deinit(c: *Choices, gpa: std.mem.Allocator) void {
+        // Owned, not borrowed: see `choices`.
+        for (c.kinds.items[@min(1, c.kinds.items.len)..]) |it| gpa.free(it);
+        for (c.projects.items[@min(1, c.projects.items.len)..]) |it| gpa.free(it);
         c.kinds.deinit(gpa);
         c.projects.deinit(gpa);
         c.* = .{};
@@ -470,8 +482,15 @@ pub const Choices = struct {
 
 /// Gathers the kinds and projects on a machine, each once, sorted.
 ///
-/// The strings point into the graph's arena, so these live exactly as
-/// long as the snapshot they came from.
+/// The strings are **copied**, not borrowed. A node's `kind` lives in
+/// its snapshot's arena, and a relist frees that arena whole; these
+/// are read on the frame after one, before the new snapshot's choices
+/// have been gathered, so borrowing them is a use-after-free waiting
+/// for a container to restart at the wrong moment. There are a dozen
+/// of them and they are short.
+///
+/// The first entry of each list is the "any" label, which is static
+/// and is not freed.
 pub fn choices(gpa: std.mem.Allocator, g: *const Graph) !Choices {
     var c: Choices = .{ .seq = g.seq, .ready = true };
     errdefer c.deinit(gpa);
@@ -487,12 +506,12 @@ pub fn choices(gpa: std.mem.Allocator, g: *const Graph) !Choices {
         if (node.id.len == 0) continue;
         if (!kinds.contains(node.kind)) {
             try kinds.put(gpa, node.kind, {});
-            try c.kinds.append(gpa, node.kind);
+            try c.kinds.append(gpa, try gpa.dupe(u8, node.kind));
         }
         const group = node.group orelse continue;
         if (!projects.contains(group)) {
             try projects.put(gpa, group, {});
-            try c.projects.append(gpa, group);
+            try c.projects.append(gpa, try gpa.dupe(u8, group));
         }
     }
 

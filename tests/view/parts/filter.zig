@@ -348,3 +348,111 @@ test "the layout does not move while somebody types" {
         }
     }
 }
+
+test "a query too long to hold gives back the caller's buffer, not a dead one" {
+    const gpa = testing.allocator;
+    var g: Graph = .init(gpa);
+    defer g.deinit();
+    try aMachine(&g);
+
+    // The remainder is built on `with`'s own stack. When the new term
+    // will not fit, the old version handed that slice straight back,
+    // so the caller was reading a frame that had already returned.
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(gpa);
+    for (0..30) |i| {
+        var one: [24]u8 = undefined;
+        try text.appendSlice(gpa, try std.fmt.bufPrint(&one, "project:p{d} ", .{i}));
+    }
+    const q = subject.parse(text.items);
+
+    var small: [24]u8 = undefined;
+    const out = subject.with(&small, &q, .kind, "container");
+
+    // Whatever it decided to keep, it has to be inside the buffer it
+    // was handed.
+    const from = @intFromPtr(out.ptr);
+    const base = @intFromPtr(&small);
+    try testing.expect(from >= base);
+    try testing.expect(from + out.len <= base + small.len);
+}
+
+test "the pickers' choices outlive the snapshot they were read from" {
+    const gpa = testing.allocator;
+
+    var saved: subject.Choices = undefined;
+    {
+        var g: Graph = .init(gpa);
+        defer g.deinit();
+        try aMachine(&g);
+        saved = try subject.choices(gpa, &g);
+    }
+    defer saved.deinit(gpa);
+
+    // The graph is gone and its arena with it. A relist does exactly
+    // this, and the pickers are read on the frame after one, before
+    // the new snapshot's choices have been gathered.
+    try testing.expect(saved.kinds.items.len > 1);
+    var found_container = false;
+    for (saved.kinds.items[1..]) |kind| {
+        try testing.expect(kind.len > 0);
+        if (std.mem.eql(u8, kind, "container")) found_container = true;
+    }
+    try testing.expect(found_container);
+}
+
+test "the pickers offer what is on the machine, sorted, with any first" {
+    const gpa = testing.allocator;
+    var g: Graph = .init(gpa);
+    defer g.deinit();
+    try aMachine(&g);
+    try add(&g, "c9", "container", "another", "shop", .ok);
+
+    var c = try subject.choices(gpa, &g);
+    defer c.deinit(gpa);
+
+    try testing.expectEqualStrings("Any kind", c.kinds.items[0]);
+    try testing.expectEqualStrings("Any project", c.projects.items[0]);
+    // Each kind once, in order, so the list does not reshuffle when a
+    // container starts.
+    for (c.kinds.items[2..], 1..) |kind, i| {
+        try testing.expect(std.mem.order(u8, c.kinds.items[i], kind) == .lt);
+    }
+    try testing.expectEqualStrings("blog", c.projects.items[1]);
+    try testing.expectEqualStrings("shop", c.projects.items[2]);
+}
+
+test "a picker writes its term into the query and takes it out again" {
+    var buf: [subject.max_query]u8 = undefined;
+
+    const none = subject.parse("");
+    const one = subject.with(&buf, &none, .kind, "container");
+    try testing.expectEqualStrings("kind:container", one);
+
+    // Setting a picker replaces its own term and leaves the rest of
+    // what somebody typed alone.
+    const q1 = subject.parse("shop kind:container status:failed");
+    var buf2: [subject.max_query]u8 = undefined;
+    const q2text = subject.with(&buf2, &q1, .kind, "volume");
+    const q2 = subject.parse(q2text);
+    try testing.expectEqualStrings("volume", subject.valueOf(&q2, .kind));
+    try testing.expectEqualStrings("failed", subject.valueOf(&q2, .status));
+    try testing.expect(std.mem.indexOf(u8, q2text, "shop") != null);
+
+    // And moving it back to "any" removes it, rather than leaving an
+    // empty term behind.
+    var buf3: [subject.max_query]u8 = undefined;
+    const q3 = subject.parse(subject.with(&buf3, &q2, .kind, ""));
+    try testing.expectEqualStrings("", subject.valueOf(&q3, .kind));
+    try testing.expectEqualStrings("failed", subject.valueOf(&q3, .status));
+}
+
+test "a term typed by hand moves the picker that owns it" {
+    const q = subject.parse("status:failed");
+    try testing.expectEqual(@as(usize, 2), subject.choiceOf(&q, .status, subject.status_choices));
+
+    // And one the picker does not offer leaves it on "any" rather
+    // than showing something that is not what is being filtered.
+    const odd = subject.parse("status:sideways");
+    try testing.expectEqual(@as(usize, 0), subject.choiceOf(&odd, .status, subject.status_choices));
+}
