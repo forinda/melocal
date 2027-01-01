@@ -191,7 +191,7 @@ test "problems only keeps the failures and what they are joined to" {
     try link(&g, "fine", "its_image");
 
     const q = filter_part.parse("");
-    var mask = try filter_part.apply(gpa, &g, &q, true);
+    var mask = try filter_part.apply(gpa, &g, &q, true, null);
     defer mask.deinit(gpa);
 
     // The broken container arrives with the volume it cannot find
@@ -217,7 +217,7 @@ test "problems only is one hop, not the whole component" {
     try link(&g, "two_away", "next_to_it");
 
     const q = filter_part.parse("");
-    var mask = try filter_part.apply(gpa, &g, &q, true);
+    var mask = try filter_part.apply(gpa, &g, &q, true, null);
     defer mask.deinit(gpa);
 
     // Two hops out from a busy image is most of the machine, which is
@@ -233,7 +233,7 @@ test "problems only on a healthy machine says so rather than looking broken" {
     try aChain(&g);
 
     const q = filter_part.parse("");
-    var mask = try filter_part.apply(gpa, &g, &q, true);
+    var mask = try filter_part.apply(gpa, &g, &q, true, null);
     defer mask.deinit(gpa);
     try testing.expectEqual(@as(usize, 0), mask.shown);
 
@@ -251,7 +251,7 @@ test "problems only and a typed filter narrow together" {
     try add(&g, "fine", "container", .ok);
 
     const q = filter_part.parse("kind:container");
-    var mask = try filter_part.apply(gpa, &g, &q, true);
+    var mask = try filter_part.apply(gpa, &g, &q, true, null);
     defer mask.deinit(gpa);
 
     try testing.expect(mask.holds(g.by_id.get("broken-container").?));

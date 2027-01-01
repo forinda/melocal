@@ -47,7 +47,7 @@ fn aMachine(g: *Graph) !void {
 /// what it expects without knowing the graph's order.
 fn showing(gpa: std.mem.Allocator, g: *const Graph, text: []const u8) ![][]const u8 {
     const q = subject.parse(text);
-    var mask = try subject.apply(gpa, g, &q, false);
+    var mask = try subject.apply(gpa, g, &q, false, null);
     defer mask.deinit(gpa);
 
     var out: std.ArrayList([]const u8) = .empty;
@@ -167,7 +167,7 @@ test "an empty query filters nothing, and says so" {
 
     const q = subject.parse("   ");
     try testing.expect(q.empty());
-    var mask = try subject.apply(gpa, &g, &q, false);
+    var mask = try subject.apply(gpa, &g, &q, false, null);
     defer mask.deinit(gpa);
     try testing.expect(!mask.filtering);
     try testing.expectEqual(g.liveNodes(), mask.shown);
@@ -187,7 +187,7 @@ test "what is hidden is said in words, not only by fading" {
     try aMachine(&g);
 
     const q = subject.parse("status:failed");
-    var mask = try subject.apply(gpa, &g, &q, false);
+    var mask = try subject.apply(gpa, &g, &q, false, null);
     defer mask.deinit(gpa);
 
     // Fading is invisible to a screen reader. Without this sentence a
@@ -205,7 +205,7 @@ test "a query that matches nothing says that, rather than looking empty" {
     try aMachine(&g);
 
     const q = subject.parse("kind:nothingatall");
-    var mask = try subject.apply(gpa, &g, &q, false);
+    var mask = try subject.apply(gpa, &g, &q, false, null);
     defer mask.deinit(gpa);
     try testing.expectEqual(@as(usize, 0), mask.shown);
 
@@ -248,7 +248,7 @@ test "the mask is not worked out again for a query that has not changed" {
     try aMachine(&g);
 
     const q = subject.parse("kind:container");
-    var mask = try subject.apply(gpa, &g, &q, false);
+    var mask = try subject.apply(gpa, &g, &q, false, null);
     defer mask.deinit(gpa);
 
     try testing.expect(mask.current(&g, &q, false));
@@ -278,7 +278,7 @@ test "filtering 500 nodes fits inside a frame" {
 
     const q = subject.parse("kind:container project:shop status:failed");
     const started = std.Io.Clock.awake.now(testing.io).nanoseconds;
-    var mask = try subject.apply(gpa, &g, &q, false);
+    var mask = try subject.apply(gpa, &g, &q, false, null);
     defer mask.deinit(gpa);
     const took = std.Io.Clock.awake.now(testing.io).nanoseconds - started;
 
@@ -307,7 +307,7 @@ test "the table shows exactly what the map does not fade" {
     // a non-match where the map fades it. The set has to be the same
     // either way, or they are two answers to one question.
     const q = subject.parse("project:shop");
-    var mask = try subject.apply(gpa, &g, &q, false);
+    var mask = try subject.apply(gpa, &g, &q, false, null);
     defer mask.deinit(gpa);
 
     var rows = try table_part.build(gpa, &g, null, &mask);
@@ -335,7 +335,7 @@ test "the layout does not move while somebody types" {
     const queries = [_][]const u8{ "s", "sh", "shop", "shop-db", "kind:image", "nothingatall" };
     for (queries) |text| {
         const q = subject.parse(text);
-        var mask = try subject.apply(gpa, &g, &q, false);
+        var mask = try subject.apply(gpa, &g, &q, false, null);
         defer mask.deinit(gpa);
 
         var after = try melocal.view.layout.place(gpa, &g, &memory);

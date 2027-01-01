@@ -182,3 +182,130 @@ test "a file from a newer melocal is never written over" {
     try testing.expect(std.mem.indexOf(u8, after, "99") != null);
     try testing.expect(std.mem.indexOf(u8, after, "0.3") == null);
 }
+
+// ---------------------------------------------------------------------
+// Saved views (#30).
+
+fn aView(gpa: std.mem.Allocator, name: []const u8) !subject.View {
+    var v: subject.View = .{};
+    errdefer melocal.view.views.free(gpa, &v);
+    try v.name.appendSlice(gpa, name);
+    try v.query.appendSlice(gpa, "kind:container status:failed");
+    v.problems_only = true;
+    v.group_by = .label;
+    try v.group_label.appendSlice(gpa, "team");
+    v.split_at = 0.55;
+    v.panel_open = false;
+
+    var folded: subject.Name = .{};
+    try folded.text.appendSlice(gpa, "shop");
+    try v.collapsed.append(gpa, folded);
+
+    var pin: subject.Name = .{};
+    try pin.text.appendSlice(gpa, "local docker//compose_service/shop_db");
+    try v.pinned.append(gpa, pin);
+    return v;
+}
+
+test "a saved view survives a restart, whole" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const dir = try tempDir(arena, "views");
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    {
+        var store = try inTempDir(gpa, io, dir);
+        defer store.deinit();
+        try testing.expectEqual(@as(usize, 0), store.value.views.items.len);
+
+        try store.value.views.append(gpa, try aView(gpa, "Broken things"));
+        store.changed(0);
+    }
+
+    // Everything a view holds, not just its name: a view that came
+    // back with its filter and lost its pins would be worse than one
+    // that did not come back at all, because nobody would notice.
+    var again = try inTempDir(gpa, io, dir);
+    defer again.deinit();
+    try testing.expect(again.problem == null);
+    try testing.expectEqual(@as(usize, 1), again.value.views.items.len);
+
+    const got = again.value.views.items[0];
+    try testing.expectEqualStrings("Broken things", got.name.items);
+    try testing.expectEqualStrings("kind:container status:failed", got.query.items);
+    try testing.expect(got.problems_only);
+    try testing.expectEqual(subject.Grouping.label, got.group_by);
+    try testing.expectEqualStrings("team", got.group_label.items);
+    try testing.expectEqual(@as(f32, 0.55), got.split_at);
+    try testing.expect(!got.panel_open);
+    try testing.expectEqual(@as(usize, 1), got.collapsed.items.len);
+    try testing.expectEqualStrings("shop", got.collapsed.items[0].text.items);
+    try testing.expectEqual(@as(usize, 1), got.pinned.items.len);
+    try testing.expectEqualStrings("local docker//compose_service/shop_db", got.pinned.items[0].text.items);
+}
+
+test "several views keep their order and their own contents" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const dir = try tempDir(arena, "manyviews");
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+
+    {
+        var store = try inTempDir(gpa, io, dir);
+        defer store.deinit();
+        for ([_][]const u8{ "One", "Two", "Three" }) |name| {
+            try store.value.views.append(gpa, try aView(gpa, name));
+        }
+        store.changed(0);
+    }
+
+    var again = try inTempDir(gpa, io, dir);
+    defer again.deinit();
+    try testing.expectEqual(@as(usize, 3), again.value.views.items.len);
+    for ([_][]const u8{ "One", "Two", "Three" }, again.value.views.items) |want, got| {
+        try testing.expectEqualStrings(want, got.name.items);
+    }
+}
+
+test "settings written before views existed still read" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const dir = try tempDir(arena, "oldfile");
+    std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    defer std.Io.Dir.cwd().deleteTree(io, dir) catch {};
+    try zui.paths.create(io, dir);
+
+    // A file from a melocal that had no views at all. Adding a field
+    // must not make an older file unreadable: the rule for this store
+    // is that a missing value falls back to its default.
+    var d = try std.Io.Dir.cwd().openDir(io, dir, .{});
+    defer d.close(io);
+    try d.writeFile(io, .{
+        .sub_path = file_name,
+        .data =
+        \\{"version":1,"value":{"split_at":0.4,"panel_open":false}}
+        ,
+    });
+
+    var store = try inTempDir(gpa, io, dir);
+    defer store.deinit();
+    try testing.expectEqual(@as(f32, 0.4), store.value.split_at);
+    try testing.expectEqual(@as(usize, 0), store.value.views.items.len);
+}

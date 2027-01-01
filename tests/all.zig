@@ -40,4 +40,5 @@ test {
     _ = @import("view/parts/table.zig");
     _ = @import("view/parts/filter.zig");
     _ = @import("view/parts/trace.zig");
+    _ = @import("view/parts/views.zig");
 }

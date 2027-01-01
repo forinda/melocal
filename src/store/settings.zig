@@ -44,12 +44,56 @@ pub const file_name = "settings.json";
 ///
 /// Every field needs a default that is correct on a first launch, since
 /// that is what a missing or unreadable file falls back to.
+/// The most views kept. Past this many the palette is a list nobody
+/// reads, and a view nobody can find is a view nobody has.
+pub const max_views = 16;
+
+/// One string in a stored list.
+///
+/// A list of bare strings is not a shape `zui.Persisted` owns; a list
+/// of records each holding one is.
+pub const Name = struct {
+    text: std.ArrayList(u8) = .empty,
+};
+
+/// How a saved view had the map grouped.
+///
+/// Its own enum rather than `layout.By`, because what is written to
+/// disk should not change shape when a union in the view layer does,
+/// and because an enum is one word in the file.
+pub const Grouping = enum { project, context, label, none };
+
+/// A screen somebody wants back: what was being looked at, and how.
+///
+/// Not the window's size or where it was: that is the compositor's
+/// business and a view that moved the window would be a nuisance.
+pub const View = struct {
+    name: std.ArrayList(u8) = .empty,
+    /// The filter, exactly as typed.
+    query: std.ArrayList(u8) = .empty,
+    problems_only: bool = false,
+    group_by: Grouping = .project,
+    /// The label key, when `group_by` is `.label`.
+    group_label: std.ArrayList(u8) = .empty,
+    /// The projects folded shut, by name.
+    collapsed: std.ArrayList(Name) = .empty,
+    /// Nodes kept visible whatever the filter says, by layout key:
+    /// the key and not the id, because an id changes every time a
+    /// container is replaced and a pin that came unstuck on a restart
+    /// would be worse than no pin.
+    pinned: std.ArrayList(Name) = .empty,
+    split_at: f32 = 0.72,
+    panel_open: bool = true,
+};
+
 pub const Settings = struct {
     /// Where the divider sits between the canvas and the detail panel,
     /// as a fraction of the width (#11).
     split_at: f32 = 0.72,
     /// Whether the detail panel is shown.
     panel_open: bool = true,
+    /// Saved views (#30), newest last.
+    views: std.ArrayList(View) = .empty,
 
     /// Clamps anything a hand-edited or older file may hold.
     ///

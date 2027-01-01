@@ -22,6 +22,7 @@ const canvas_part = @import("parts/canvas.zig");
 const table_part = @import("parts/table.zig");
 const filter_part = @import("parts/filter.zig");
 const trace_part = @import("parts/trace.zig");
+const views_part = @import("parts/views.zig");
 
 const App = @This();
 
@@ -106,7 +107,9 @@ last_frame_ms: i64 = 0,
 dismissals: ?dismissed.Store = null,
 /// What was last handed to the store, so a save is asked for only when
 /// something actually moved.
-saved: settings.Settings = .{},
+/// The two remembered scalars as last written, so a frame that
+/// changed neither owes no write.
+saved: Remembered = .{},
 /// What melocal has done. Null when it could not be opened, which is not
 /// fatal: acting without a log beats refusing to act.
 log: ?activity.Log = null,
@@ -119,8 +122,8 @@ palette_query: std.ArrayList(u8) = .empty,
 /// App` on purpose. A screen describes what the window holds and changes
 /// nothing, so anything that has to be worked out first is worked out in
 /// `build`.
-actions: [commands.count]zui.Action = undefined,
-palette_items: [commands.count]zui.widgets.PaletteItem = undefined,
+actions: [commands.count + 2 * settings.max_views]zui.Action = undefined,
+palette_items: [commands.count + 2 * settings.max_views]zui.widgets.PaletteItem = undefined,
 action_count: usize = 0,
 
 /// The live event stream, while there is one.
@@ -158,6 +161,28 @@ view: canvas_part.View = .{},
 /// table can never disagree about what matches.
 filter_query: std.ArrayList(u8) = .empty,
 filter_mask: filter_part.Mask = .{},
+/// Nodes kept visible whatever the filter says, by layout key (#30).
+///
+/// By layout key and not by id: an id changes every time a container
+/// is replaced, and a pin that came unstuck when something restarted
+/// would be worse than no pin at all.
+pinned: std.StringHashMapUnmanaged(void) = .empty,
+/// The name in the view box, which is both what a save is called and
+/// what a rename renames to.
+view_name: std.ArrayList(u8) = .empty,
+/// Which saved view was opened last, so a rename knows what to
+/// rename.
+open_view: ?usize = null,
+/// Set when a view was saved, renamed or deleted, so the next frame
+/// tells the store a write is owed.
+views_changed: bool = false,
+/// Where the saved views' palette labels are built, one open and one
+/// delete each. They have to outlive the frame, because an action is
+/// dispatched after the screen is built.
+view_labels: [settings.max_views][2][views_part.max_name + 16]u8 = undefined,
+/// What to say about the view just opened, when part of it is gone.
+view_note: std.ArrayList(u8) = .empty,
+
 /// What the map is grouped by (#30).
 group_by: canvas_part.By = .project,
 /// The label key `group_by` uses when it is `.label`, owned here
@@ -217,6 +242,16 @@ selected_link: usize = 0,
 /// The last event, for the status line: proof the stream is live.
 last_event: [96]u8 = undefined,
 last_event_len: usize = 0,
+
+/// What `saveSettings` compares frame to frame.
+///
+/// Not `Settings` itself: that now holds lists, which `std.meta.eql`
+/// compares by pointer and length and which there is no reason to
+/// compare every frame anyway.
+pub const Remembered = struct {
+    split_at: f32 = 0.72,
+    panel_open: bool = true,
+};
 
 pub const Msg = enum {
     retry_now,
@@ -307,7 +342,7 @@ fn loadSettings(app: *App, environ: *const std.process.Environ.Map) void {
     const value = store.value.clamped();
     app.split_at = value.split_at;
     app.panel_open = value.panel_open;
-    app.saved = value;
+    app.saved = .{ .split_at = value.split_at, .panel_open = value.panel_open };
     app.store = store;
 }
 
@@ -331,6 +366,11 @@ pub fn deinit(app: *App) void {
     app.palette_query.deinit(app.gpa);
     app.filter_query.deinit(app.gpa);
     app.group_label.deinit(app.gpa);
+    app.view_name.deinit(app.gpa);
+    app.view_note.deinit(app.gpa);
+    var pins = app.pinned.keyIterator();
+    while (pins.next()) |key| app.gpa.free(key.*);
+    app.pinned.deinit(app.gpa);
     app.filter_mask.deinit(app.gpa);
     if (app.reach) |*r| r.deinit(app.gpa);
     app.filter_choices.deinit(app.gpa);
@@ -638,7 +678,15 @@ fn canvas(app: *const App, ui: *Ui) Ui.Of(.column) {
     const only = ui.row().set(.gap, .sm).set(.wrap, true).mount(.{
         ui.segmented(&.{ "Everything", "Problems only" }, .pick_problems),
         ui.dropdown("Group by", group_choices, .pick_group),
+        // The name a view is saved under, and renamed to. The palette
+        // cannot take free text, so this box is where the words come
+        // from and the palette is where the doing happens.
+        ui.searchField("View name", .view_name),
     });
+    // What a restored view could not find. Empty most of the time,
+    // and a label rather than a dialog: it is worth saying and not
+    // worth interrupting anybody over.
+    const view_note = ui.label(app.view_note.items).set(.role, .caption);
     // Said out loud, not only shown by fading: fading is invisible to
     // a screen reader, and a reader who cannot see the map would have
     // no way of knowing anything was hidden.
@@ -659,6 +707,7 @@ fn canvas(app: *const App, ui: *Ui) Ui.Of(.column) {
             search,
             pickers,
             only,
+            view_note,
             filtered,
             traced,
             ui.table(
@@ -678,6 +727,7 @@ fn canvas(app: *const App, ui: *Ui) Ui.Of(.column) {
         search,
         pickers,
         only,
+        view_note,
         filtered,
         traced,
         // The map itself. `custom` hands a rect and the frame over, which
@@ -807,6 +857,14 @@ pub fn build(app: *App, f: *zui.Ui.Frame) !void {
     app.buildCommands();
 
     try zui.builder.render(f, app, screen);
+
+    // Built again, because the selection is made *during* the render:
+    // the canvas reads the keys and the pointer as it draws. Built
+    // only before it, a command that depends on the selection carries
+    // the previous frame's answer, and since the app draws no frames
+    // while nothing is happening, "previous" can be a long time ago.
+    // That left "Pin this" disabled with something plainly selected.
+    app.buildCommands();
     try app.runCommands(f);
 }
 
@@ -836,14 +894,19 @@ fn saveSettings(app: *App, f: *zui.Ui.Frame) void {
     // second takes the address of a copy, so the save would be marked
     // owed on a temporary and nothing would ever reach the disk.
     if (app.store) |*store| {
-        const now: settings.Settings = .{ .split_at = app.split_at, .panel_open = app.panel_open };
-        if (std.meta.eql(now, app.saved)) return;
+        const now: Remembered = .{ .split_at = app.split_at, .panel_open = app.panel_open };
+        if (std.meta.eql(now, app.saved) and !app.views_changed) return;
 
-        store.value = now;
+        // The two fields, not the whole struct. Assigning a fresh
+        // `Settings` would drop the saved views with it, every frame,
+        // which is a quiet way to lose somebody's work.
+        store.value.split_at = now.split_at;
+        store.value.panel_open = now.panel_open;
         // Batched: zui writes it a second later, on a worker, so calling
         // this every frame a divider is dragged costs one write.
         store.changed(f.time_ms);
         app.saved = now;
+        app.views_changed = false;
     }
 }
 
@@ -856,9 +919,38 @@ fn buildCommands(app: *App) void {
         .problems_only = app.problems_only,
         .tracing = app.tracing,
         .has_selection = app.view.selected != null,
-    }, &app.actions);
-    _ = commands.paletteItems(acts, &app.palette_items);
-    app.action_count = acts.len;
+        .can_save_view = views_part.usable(app.view_name.items) != null,
+        .view_open = app.open_view != null,
+        .pinned = app.selectedIsPinned(),
+    }, app.actions[0..commands.count]);
+    // The saved views are commands too, two each: the palette is
+    // where #30 asks for them to be listed, and a view nobody can
+    // find is a view nobody has.
+    var n = acts.len;
+    for (app.savedViews(), 0..) |view, i| {
+        if (n + 2 > app.actions.len) break;
+        app.actions[n] = .{
+            .name = "view.open",
+            .label = app.viewLabel(i, "Open view: ", view.name.items),
+        };
+        n += 1;
+        app.actions[n] = .{
+            .name = "view.delete",
+            .label = app.viewLabel(i, "Delete view: ", view.name.items),
+        };
+        n += 1;
+    }
+    _ = commands.paletteItems(app.actions[0..n], &app.palette_items);
+    app.action_count = n;
+}
+
+/// The label for a view's palette entry, kept in a buffer of the
+/// app's so it outlives the frame the action is dispatched on.
+fn viewLabel(app: *App, i: usize, prefix: []const u8, name: []const u8) []const u8 {
+    if (i >= app.view_labels.len) return prefix;
+    const buf = &app.view_labels[i];
+    const which: usize = if (std.mem.startsWith(u8, prefix, "Open")) 0 else 1;
+    return std.fmt.bufPrint(&buf[which], "{s}{s}", .{ prefix, name }) catch prefix;
 }
 
 /// Runs whatever was triggered this frame.
@@ -873,6 +965,13 @@ fn buildCommands(app: *App) void {
 /// dispatching before the screen meant Ctrl+P did nothing at all.
 fn runCommands(app: *App, f: *zui.Ui.Frame) !void {
     for (try zui.action.dispatch(f, app.actions[0..app.action_count])) |i| {
+        // Past the fixed table are the saved views, two rows each:
+        // open, then delete, in the order they are stored.
+        if (i >= commands.count) {
+            const at = (i - commands.count) / 2;
+            if ((i - commands.count) % 2 == 0) app.openView(at) else app.deleteView(at);
+            continue;
+        }
         switch (@as(commands.Name, @fromBackingInt(@intCast(i)))) {
             .reconnect => {
                 app.backoff.reset();
@@ -881,6 +980,9 @@ fn runCommands(app: *App, f: *zui.Ui.Frame) !void {
             },
             .refresh => app.relist(),
             .toggle_panel => app.panel_open = !app.panel_open,
+            .save_view => app.saveView(),
+            .rename_view => app.renameView(),
+            .pin_selected => app.togglePin(),
             .toggle_problems => {
                 app.problems_only = !app.problems_only;
                 app.pick_problems = if (app.problems_only) 1 else 0;
@@ -1131,7 +1233,7 @@ fn refreshFilter(app: *App) void {
     const g = app.snapshot() orelse return;
     const q = filter_part.parse(app.filter_query.items);
     if (app.filter_mask.current(g, &q, app.problems_only)) return;
-    const next = filter_part.apply(app.gpa, g, &q, app.problems_only) catch return;
+    const next = filter_part.apply(app.gpa, g, &q, app.problems_only, &app.pinned) catch return;
     app.filter_mask.deinit(app.gpa);
     if (app.reach) |*r| r.deinit(app.gpa);
     app.filter_choices.deinit(app.gpa);
@@ -1291,4 +1393,162 @@ fn readGrouping(app: *App) void {
     if (node) |n| {
         if (app.placement) |*p| app.view.selected = p.boxOfNode(n);
     }
+}
+
+/// The saved views, or nothing when there is no store.
+pub fn savedViews(app: *const App) []const settings.View {
+    const store = if (app.store) |*it| it else return &.{};
+    return store.value.views.items;
+}
+
+/// Saves what is on screen under the name in the view box.
+///
+/// A name already used is overwritten rather than added twice: two
+/// views with one name is a thing somebody has to tell apart by
+/// guessing, and overwriting is what they meant.
+fn saveView(app: *App) void {
+    const store = if (app.store) |*it| it else return;
+    const name = views_part.usable(app.view_name.items) orelse return;
+
+    var made: settings.View = .{};
+    errdefer views_part.free(app.gpa, &made);
+    app.fillView(&made, name) catch return;
+
+    if (views_part.indexOf(store.value.views.items, name)) |at| {
+        views_part.free(app.gpa, &store.value.views.items[at]);
+        store.value.views.items[at] = made;
+    } else {
+        if (store.value.views.items.len >= settings.max_views) {
+            views_part.free(app.gpa, &made);
+            app.sayAboutView("There is no room for another view. Delete one first.") catch {};
+            return;
+        }
+        store.value.views.append(app.gpa, made) catch {
+            views_part.free(app.gpa, &made);
+            return;
+        };
+    }
+    app.views_changed = true;
+    app.sayAboutView("") catch {};
+}
+
+fn fillView(app: *const App, into: *settings.View, name: []const u8) !void {
+    try views_part.setText(app.gpa, &into.name, name);
+    try views_part.setText(app.gpa, &into.query, app.filter_query.items);
+    into.problems_only = app.problems_only;
+    into.group_by = views_part.groupingOf(app.group_by);
+    try views_part.setText(app.gpa, &into.group_label, switch (app.group_by) {
+        .label => |key| key,
+        else => "",
+    });
+    try views_part.setNames(app.gpa, &into.collapsed, &app.collapsed);
+    try views_part.setNames(app.gpa, &into.pinned, &app.pinned);
+    into.split_at = app.split_at;
+    into.panel_open = app.panel_open;
+}
+
+/// Puts a saved view back, and says what of it is gone.
+fn openView(app: *App, at: usize) void {
+    const store = if (app.store) |*it| it else return;
+    if (at >= store.value.views.items.len) return;
+    const view = &store.value.views.items[at];
+
+    views_part.setText(app.gpa, &app.filter_query, view.query.items) catch {};
+    views_part.setText(app.gpa, &app.view_name, view.name.items) catch {};
+    app.problems_only = view.problems_only;
+    app.pick_problems = if (view.problems_only) 1 else 0;
+
+    views_part.setText(app.gpa, &app.group_label, view.group_label.items) catch {};
+    app.group_by = views_part.groupingFrom(view.group_by, app.group_label.items);
+    app.pick_group = switch (app.group_by) {
+        .project => 0,
+        .context => 1,
+        else => 2,
+    };
+
+    views_part.intoSet(app.gpa, &app.collapsed, view.collapsed.items) catch {};
+    views_part.intoSet(app.gpa, &app.pinned, view.pinned.items) catch {};
+    app.split_at = view.split_at;
+    app.panel_open = view.panel_open;
+
+    // The grouping and what is folded both decide the areas, so the
+    // remembered slots mean nothing now.
+    if (app.layout_memory) |*m| m.clear();
+    app.relayout();
+
+    // Opened either way, and then told what is not here. Refusing to
+    // open it would be worse, and opening it silently would leave
+    // somebody waiting for a node that is not coming.
+    var buf: [256]u8 = undefined;
+    const said = if (app.snapshot()) |g|
+        views_part.missingIn(view, g).describe(&buf, view.name.items)
+    else
+        "";
+    app.sayAboutView(said) catch {};
+    app.open_view = at;
+}
+
+fn deleteView(app: *App, at: usize) void {
+    const store = if (app.store) |*it| it else return;
+    if (at >= store.value.views.items.len) return;
+    var gone = store.value.views.orderedRemove(at);
+    views_part.free(app.gpa, &gone);
+    app.views_changed = true;
+    app.sayAboutView("") catch {};
+}
+
+/// Renames the view whose name is open in the box.
+///
+/// The palette cannot take free text, so the new name comes from the
+/// box and the command renames whichever view is open. Clunkier than
+/// typing it in the palette, and the alternative was a rename that
+/// could only ever call a view what it was already called.
+fn renameView(app: *App) void {
+    const store = if (app.store) |*it| it else return;
+    const at = app.open_view orelse return;
+    if (at >= store.value.views.items.len) return;
+    const name = views_part.usable(app.view_name.items) orelse return;
+    if (views_part.indexOf(store.value.views.items, name)) |clash| {
+        if (clash != at) {
+            app.sayAboutView("Another view is already called that.") catch {};
+            return;
+        }
+    }
+    views_part.setText(app.gpa, &store.value.views.items[at].name, name) catch return;
+    app.views_changed = true;
+    app.sayAboutView("") catch {};
+}
+
+fn sayAboutView(app: *App, text: []const u8) !void {
+    try views_part.setText(app.gpa, &app.view_note, text);
+}
+
+/// The layout key of whatever is selected, or null.
+fn selectedKey(app: *const App) ?[]const u8 {
+    const g = app.snapshot() orelse return null;
+    const p = if (app.placement) |*it| it else return null;
+    const box = app.view.selected orelse return null;
+    if (box >= p.boxes.items.len) return null;
+    const node = p.boxes.items[box].node;
+    if (node >= g.nodes.items.len) return null;
+    return g.nodes.items[node].layout_key;
+}
+
+pub fn selectedIsPinned(app: *const App) bool {
+    const key = app.selectedKey() orelse return false;
+    return app.pinned.contains(key);
+}
+
+/// Pins or unpins the selection.
+fn togglePin(app: *App) void {
+    const key = app.selectedKey() orelse return;
+    if (app.pinned.fetchRemove(key)) |gone| {
+        app.gpa.free(gone.key);
+        return;
+    }
+    const owned = app.gpa.dupe(u8, key) catch return;
+    app.pinned.put(app.gpa, owned, {}) catch {
+        app.gpa.free(owned);
+        return;
+    };
 }

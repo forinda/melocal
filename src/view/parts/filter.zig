@@ -173,7 +173,16 @@ pub const Mask = struct {
 /// One pass over the nodes, plus one pass over the edges first to learn
 /// each container's image and ports. Asking the graph per node per term
 /// would be the obvious way and is quadratic in the edges.
-pub fn apply(gpa: std.mem.Allocator, g: *const Graph, q: *const Query, problems_only: bool) !Mask {
+/// A set of layout keys kept whatever the filter says.
+pub const Pinned = std.StringHashMapUnmanaged(void);
+
+pub fn apply(
+    gpa: std.mem.Allocator,
+    g: *const Graph,
+    q: *const Query,
+    problems_only: bool,
+    pinned: ?*const Pinned,
+) !Mask {
     var m: Mask = .{
         .seq = g.seq,
         .filtering = !q.empty() or problems_only,
@@ -231,6 +240,16 @@ pub fn apply(gpa: std.mem.Allocator, g: *const Graph, q: *const Query, problems_
         if (node.id.len == 0) continue;
         m.total += 1;
         if (!m.filtering) continue;
+        // A pin beats the filter. That is what pinning is for: the
+        // one container somebody is watching stays on screen while
+        // they narrow everything else away from around it.
+        if (pinned) |set| {
+            if (set.contains(node.layout_key)) {
+                m.bits.set(i);
+                m.shown += 1;
+                continue;
+            }
+        }
         if (problems_only and !kept.isSet(i)) continue;
         if (matches(node, linked.get(@intCast(i)), q)) {
             m.bits.set(i);

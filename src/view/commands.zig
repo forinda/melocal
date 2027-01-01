@@ -26,6 +26,9 @@ pub const Name = enum {
     toggle_view,
     toggle_problems,
     toggle_trace,
+    save_view,
+    rename_view,
+    pin_selected,
     open_palette,
     quit,
 };
@@ -41,6 +44,12 @@ pub const Context = struct {
     tracing: bool = false,
     /// Nothing to trace from without a selection.
     has_selection: bool = false,
+    /// Whether the view box holds a name worth saving under.
+    can_save_view: bool = false,
+    /// Whether a saved view is open, so renaming means something.
+    view_open: bool = false,
+    /// Whether the selected node is already pinned.
+    pinned: bool = false,
 };
 
 /// Fills `out` and returns it. The actions borrow nothing that does not
@@ -85,6 +94,25 @@ pub fn table(c: Context, out: *[count]zui.Action) []const zui.Action {
             .enabled = c.tracing or c.has_selection,
         },
         .{
+            .name = "view.save",
+            .label = "Save this view",
+            .shortcut = .{ .key = .s, .mods = .{ .ctrl = true } },
+            // Without a name there is nothing to call it, and a view
+            // called "" is one nobody can pick out of a list.
+            .enabled = c.can_save_view,
+        },
+        .{
+            .name = "view.rename",
+            .label = "Rename the open view to what is in the box",
+            .enabled = c.view_open and c.can_save_view,
+        },
+        .{
+            .name = "node.pin",
+            .label = if (c.pinned) "Unpin this" else "Pin this, so a filter keeps it",
+            .shortcut = .{ .key = .p, .mods = .{ .ctrl = true, .shift = true } },
+            .enabled = c.has_selection,
+        },
+        .{
             .name = "palette.open",
             .label = "Command palette",
             .shortcut = .{ .key = .p, .mods = .{ .ctrl = true } },
@@ -106,10 +134,15 @@ pub fn table(c: Context, out: *[count]zui.Action) []const zui.Action {
 /// decides whether a command can be *found*, not just whether it can be
 /// run, so it should turn on what is genuinely impossible now and not on
 /// what merely looks untidy.
+/// Points each palette row at its action.
+///
+/// A slice, not a fixed array: the saved views add a row each and
+/// there is no fixed number of those.
 pub fn paletteItems(
     actions: []const zui.Action,
-    out: *[count]zui.widgets.PaletteItem,
+    out: []zui.widgets.PaletteItem,
 ) []const zui.widgets.PaletteItem {
-    for (actions, 0..) |*action, i| out[i] = .{ .action = action };
-    return out[0..actions.len];
+    const n = @min(actions.len, out.len);
+    for (actions[0..n], 0..) |*action, i| out[i] = .{ .action = action };
+    return out[0..n];
 }
