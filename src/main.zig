@@ -30,4 +30,5 @@ pub fn main(init: std.process.Init) !void {
 test {
     std.testing.refAllDecls(@This());
     _ = App;
+    _ = @import("docker/Client.zig");
 }
