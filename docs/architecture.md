@@ -80,10 +80,16 @@ it, so `tools/throwaway-engine.sh` starts a rootless dockerd with its own
 socket, data-root and exec-root, to be killed freely:
 
 ```sh
-DOCKER_HOST=$(tools/throwaway-engine.sh start /tmp/throwaway) ZUI_DEBUG=1 zig build run
+dir=$(tools/throwaway-engine.sh start)
+DOCKER_HOST=$(tools/throwaway-engine.sh host "$dir") ZUI_DEBUG=1 zig build run
 # kill it, watch melocal say it is resyncing, start it again, watch it recover
-tools/throwaway-engine.sh stop /tmp/throwaway
+tools/throwaway-engine.sh stop "$dir"
 ```
+
+It makes its own 0700 directory and prints it rather than taking a path: a
+predictable one under a world-writable `/tmp` can be pre-created by another
+user, and this writes a socket, a data-root and a log into it and later
+`rm -rf`s it.
 
 This is what found the reconnect deadlock: two timers sharing one field, one
 removing what the other armed. Unit tests did not, and could not — both halves
