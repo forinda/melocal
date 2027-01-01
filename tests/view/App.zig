@@ -653,3 +653,60 @@ test "recovery: a cluster that cannot be reached" {
     // covered.
     return error.SkipZigTest;
 }
+
+test "the window is drawn and accessible on a HiDPI screen too" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+
+    // Twice the pixels for the same window: the canvas is handed a rect
+    // in pixels and a scale of 2, and everything it draws has to take
+    // account of it. A map framed to a quarter of the window, or clicks
+    // landing at half the distance, are the usual way this goes wrong,
+    // and every test at scale 1 passes while it does.
+    var w: zui.headless.Window = try .open(gpa, 1600, 1200, 2);
+    defer w.close();
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+
+    var app = init(gpa, testing.io, &env);
+    defer app.deinit();
+
+    try ui.run(testing.io, &w, &app, build);
+
+    var audit = try zui.testing.audit(gpa, .fromUi(&ui, w.bitmap()));
+    defer audit.deinit();
+    try audit.expectAccessible(.{});
+
+    // The map got a real rect rather than a collapsed one: a custom node
+    // has no contents to size itself from, so this is the check that it
+    // was told to grow both ways.
+    const map = try zui.testing.Finder.of(&ui).one(.{ .label = "The map" });
+    try testing.expect(map.bounds.w > 100);
+    try testing.expect(map.bounds.h > 100);
+}
+
+test "the map is given a rect to draw in" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+
+    var w: zui.headless.Window = try .open(gpa, 800, 600, 1);
+    defer w.close();
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+
+    var app = init(gpa, testing.io, &env);
+    defer app.deinit();
+
+    try ui.run(testing.io, &w, &app, build);
+
+    // Found by name, and wide as well as tall: this began as a canvas
+    // with a width of zero, which draws nothing and looks exactly like a
+    // broken renderer.
+    const map = try zui.testing.Finder.of(&ui).one(.{ .label = "The map" });
+    try testing.expect(map.bounds.w > 100);
+    try testing.expect(map.bounds.h > 100);
+}

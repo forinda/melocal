@@ -231,25 +231,35 @@ test "the graph cannot be pushed off-screen" {
     var p = try subject.place(gpa, &g);
     defer p.deinit(gpa);
 
-    const rect: Rect = .{ .x = 0, .y = 0, .w = 800, .h = 600 };
-    var v: subject.View = .{};
+    // Shoved hard in every direction, the graph still overlaps the view,
+    // whatever the screen's scale.
+    for ([_]f32{ 1, 2 }) |scale| {
+        const rect: Rect = .{ .x = 0, .y = 0, .w = 800 * scale, .h = 600 * scale };
+        var v: subject.View = .{};
+        for ([_][2]f32{ .{ 99999, 0 }, .{ -99999, 0 }, .{ 0, 99999 }, .{ 0, -99999 }, .{ 99999, -99999 } }) |shove| {
+            v.pan = shove;
+            v.clamp(&p, rect, scale);
 
-    // Shoved hard in every direction, the graph still overlaps the view.
-    for ([_][2]f32{ .{ 99999, 0 }, .{ -99999, 0 }, .{ 0, 99999 }, .{ 0, -99999 }, .{ 99999, -99999 } }) |shove| {
-        v.pan = shove;
-        v.clamp(&p, rect, 1);
-
-        const gw = p.bounds.w * v.zoom;
-        const gh = p.bounds.h * v.zoom;
-        try testing.expect(v.pan[0] + gw > 0);
-        try testing.expect(v.pan[0] < rect.w);
-        try testing.expect(v.pan[1] + gh > 0);
-        try testing.expect(v.pan[1] < rect.h);
+            const gw = p.bounds.w * v.zoom;
+            const gh = p.bounds.h * v.zoom;
+            // The view in the view's own units, which is what the pan is
+            // measured in: dividing here is the point of the test.
+            try testing.expect(v.pan[0] + gw > 0);
+            try testing.expect(v.pan[0] < rect.w / scale);
+            try testing.expect(v.pan[1] + gh > 0);
+            try testing.expect(v.pan[1] < rect.h / scale);
+        }
     }
 }
 
 test "fit-to-view puts the whole graph on screen, at the sizes a real machine reaches" {
-    for ([_]usize{ 1, 9, 90, 400 }) |count| try fitsOnScreen(count);
+    // Both scales: a HiDPI screen hands the canvas a rect in pixels and
+    // a scale of 2, and the view's own units are the unscaled ones. Get
+    // that wrong and the map is framed to a quarter of the window, which
+    // no test at scale 1 can see.
+    for ([_]f32{ 1, 2 }) |scale| {
+        for ([_]usize{ 1, 9, 90, 400 }) |count| try fitsOnScreen(count, scale);
+    }
 }
 
 /// Fit a graph of `count` nodes into a laptop-sized window and check that
@@ -259,7 +269,7 @@ test "fit-to-view puts the whole graph on screen, at the sizes a real machine re
 /// ninety fits at a comfortable zoom and a graph of four hundred needs to
 /// go far smaller, and a floor set for the wheel would stop the second
 /// one while still passing the first.
-fn fitsOnScreen(count: usize) !void {
+fn fitsOnScreen(count: usize, scale: f32) !void {
     const gpa = testing.allocator;
     var g: Graph = .init(gpa);
     defer g.deinit();
@@ -268,16 +278,17 @@ fn fitsOnScreen(count: usize) !void {
     var p = try subject.place(gpa, &g);
     defer p.deinit(gpa);
 
-    // The canvas in a default window, less the side panel.
-    const rect: Rect = .{ .x = 16, .y = 132, .w = 543, .h = 428 };
+    // The canvas in a default window, less the side panel, in pixels:
+    // twice as many of them on a HiDPI screen.
+    const rect: Rect = .{ .x = 16 * scale, .y = 132 * scale, .w = 543 * scale, .h = 428 * scale };
     var v: subject.View = .{};
-    v.fit(&p, rect, 1);
+    v.fit(&p, rect, scale);
 
     try testing.expect(v.framed);
 
     // Every corner of every box lands inside the view.
     for (p.boxes.items) |box| {
-        const r = subject.toScreen(&v, rect, 1, box);
+        const r = subject.toScreen(&v, rect, scale, box);
         try testing.expect(r.x >= rect.x - 1);
         try testing.expect(r.y >= rect.y - 1);
         try testing.expect(r.x + r.w <= rect.x + rect.w + 1);
@@ -287,7 +298,7 @@ fn fitsOnScreen(count: usize) !void {
     // And fitting leaves the view where clamping would: a fitted graph is
     // never immediately yanked.
     const fitted = v.pan;
-    v.clamp(&p, rect, 1);
+    v.clamp(&p, rect, scale);
     try testing.expectApproxEqAbs(fitted[0], v.pan[0], 0.01);
     try testing.expectApproxEqAbs(fitted[1], v.pan[1], 0.01);
 }
@@ -324,7 +335,7 @@ test "screen and document coordinates round-trip" {
     try testing.expectApproxEqAbs(box.y, back[1], 1);
 }
 
-test "a point in the view finds the node drawn under it" {
+test "a point in the view finds the node drawn under it, at either scale" {
     const gpa = testing.allocator;
     var g: Graph = .init(gpa);
     defer g.deinit();
@@ -333,16 +344,21 @@ test "a point in the view finds the node drawn under it" {
     var p = try subject.place(gpa, &g);
     defer p.deinit(gpa);
 
-    const rect: Rect = .{ .x = 10, .y = 20, .w = 800, .h = 600 };
-    var v: subject.View = .{};
-    v.fit(&p, rect, 1);
+    // A click arrives in pixels and has to come back to the right node
+    // on a HiDPI screen as much as on an ordinary one: this is the path
+    // a missing `* scale` breaks, and it breaks it by half.
+    for ([_]f32{ 1, 2, 1.5 }) |scale| {
+        const rect: Rect = .{ .x = 10 * scale, .y = 20 * scale, .w = 800 * scale, .h = 600 * scale };
+        var v: subject.View = .{};
+        v.fit(&p, rect, scale);
 
-    // Going the whole way round — pick a box, find where it is drawn,
-    // then ask what is under the middle of that — is what a click does.
-    for (p.boxes.items, 0..) |box, i| {
-        const r = subject.toScreen(&v, rect, 1, box);
-        const doc = subject.toDoc(&v, rect, 1, .{ .x = r.x + r.w / 2, .y = r.y + r.h / 2 });
-        try testing.expectEqual(@as(?usize, i), p.hit(doc[0], doc[1]));
+        // Going the whole way round — pick a box, find where it is drawn,
+        // then ask what is under the middle of that — is what a click does.
+        for (p.boxes.items, 0..) |box, i| {
+            const r = subject.toScreen(&v, rect, scale, box);
+            const doc = subject.toDoc(&v, rect, scale, .{ .x = r.x + r.w / 2, .y = r.y + r.h / 2 });
+            try testing.expectEqual(@as(?usize, i), p.hit(doc[0], doc[1]));
+        }
     }
 }
 
