@@ -12,6 +12,7 @@ const Docker = @import("../docker/Client.zig");
 const model = @import("../docker/model.zig");
 const events = @import("../docker/events.zig");
 const commands = @import("commands.zig");
+const settings = @import("../store/settings.zig");
 
 const App = @This();
 
@@ -67,8 +68,19 @@ retry_at_ms: i64 = 0,
 /// Where the divider sits between the canvas and the detail panel, as a
 /// fraction of the width. zui's `split` keeps it in step with dragging
 /// and with the keyboard, and remembers it while the app runs.
+/// The live values the builder binds to. They mirror `store`, which is
+/// what survives a restart: the builder binds fields of `App`, so the
+/// value it writes has to be one of those, and the store is told when it
+/// has moved.
 split_at: f32 = 0.72,
 panel_open: bool = true,
+/// Settings on disk, or null when they could not be opened at all. A
+/// melocal that cannot write its config is still a working melocal, so
+/// this is never fatal.
+store: ?settings.Store = null,
+/// What was last handed to the store, so a save is asked for only when
+/// something actually moved.
+saved: settings.Settings = .{},
 palette_open: bool = false,
 palette_query: std.ArrayList(u8) = .empty,
 /// This frame's commands, built in `build` and read by `screen`.
@@ -129,14 +141,62 @@ pub fn init(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Envi
         .docker = Docker.init(gpa, io, environ) catch |err| {
             var a: App = .{ .gpa = gpa, .io = io, .docker = undefined };
             a.engine.say(false, "{s}", .{reason(err)});
+            // Settings still load: a window that cannot reach Docker is
+            // still a window, and it should open the way it was left.
+            a.loadSettings(environ);
             return a;
         },
     };
+    app.loadSettings(environ);
     app.connect();
     return app;
 }
 
+/// Reads the remembered settings, or carries on without them.
+///
+/// Nothing here is fatal. A melocal that cannot read or write its config
+/// is a melocal with default window furniture, not one that refuses to
+/// start: the store holds preferences, never truth.
+fn loadSettings(app: *App, environ: *const std.process.Environ.Map) void {
+    var store = settings.open(app.gpa, app.io, environ) catch |err| {
+        std.log.warn("settings are not being saved: {t}", .{err});
+        return;
+    };
+
+    // A file that did not read was already renamed and the defaults put
+    // back; say so rather than letting the settings quietly revert with
+    // no explanation.
+    if (store.problem) |problem| switch (problem) {
+        .kept_aside => |aside| std.log.warn(
+            "the settings file did not read; kept as {s}, starting from the defaults",
+            .{aside.name()},
+        ),
+        .unreadable => std.log.warn("the settings file cannot be read; it will not be written over", .{}),
+        .too_new => |version| std.log.warn(
+            "the settings file was written by a newer melocal (version {d}); it will not be written over",
+            .{version},
+        ),
+    };
+
+    const value = store.value.clamped();
+    app.split_at = value.split_at;
+    app.panel_open = value.panel_open;
+    app.saved = value;
+    app.store = store;
+}
+
+/// Hands the saving to the frame loop, so writes happen on its clock and
+/// on a worker rather than in a frame.
+pub fn attachStore(app: *App, ui: *zui.Ui) void {
+    if (app.store) |*store| {
+        store.attach(ui) catch |err| std.log.warn("settings will be saved on exit only: {t}", .{err});
+    }
+}
+
 pub fn deinit(app: *App) void {
+    // Writes anything still owed, so settings changed in the last second
+    // before quitting are not lost.
+    if (app.store) |*store| store.deinit();
     app.palette_query.deinit(app.gpa);
     if (app.stream) |*stream| stream.close();
     if (app.engine.len != 0 or app.engine.up) app.docker.deinit();
@@ -345,12 +405,33 @@ pub fn build(app: *App, f: *zui.Ui.Frame) !void {
 
     app.reconnect(f);
     app.followEngine(f);
+    app.saveSettings(f);
     // The table has to exist before the screen is built, because the
     // palette's rows point at it.
     app.buildCommands();
 
     try zui.builder.render(f, app, screen);
     try app.runCommands(f);
+}
+
+/// Tells the store when a remembered value has moved.
+///
+/// zui batches the write and does it on a worker, so this can be called
+/// every frame: `changed` only notes that a save is owed.
+fn saveSettings(app: *App, f: *zui.Ui.Frame) void {
+    // `if (app.store) |*store|`, not `&(app.store orelse return)`: the
+    // second takes the address of a copy, so the save would be marked
+    // owed on a temporary and nothing would ever reach the disk.
+    if (app.store) |*store| {
+        const now: settings.Settings = .{ .split_at = app.split_at, .panel_open = app.panel_open };
+        if (std.meta.eql(now, app.saved)) return;
+
+        store.value = now;
+        // Batched: zui writes it a second later, on a worker, so calling
+        // this every frame a divider is dragged costs one write.
+        store.changed(f.time_ms);
+        app.saved = now;
+    }
 }
 
 /// This frame's commands, as they stand now.

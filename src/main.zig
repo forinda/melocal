@@ -25,6 +25,7 @@ pub fn main(init: std.process.Init) !void {
 
     var app: App = .init(init.gpa, init.io, init.environ_map);
     defer app.deinit();
+    app.attachStore(&ui);
 
     try ui.run(init.io, &window, &app, App.build);
 }
@@ -33,6 +34,7 @@ test {
     std.testing.refAllDecls(@This());
     _ = App;
     _ = @import("view/commands.zig");
+    _ = @import("store/settings.zig");
     _ = @import("docker/Client.zig");
     _ = @import("docker/model.zig");
     _ = @import("docker/ports.zig");

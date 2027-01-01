@@ -73,6 +73,44 @@ container that no longer exists.
 With no process boundary, steps 1 to 3 are an internal sequence rather than a wire protocol. The numbering
 stays anyway: it is what makes a missed update detectable instead of invisible.
 
+## Where things are kept
+
+The spec said SQLite. A zui binary links no libc, so SQLite means taking
+libc on, and zglobe's database layer is a plan rather than code. None of
+this data has a query in it: no joins, no ad-hoc filters, one writer, and
+the largest thing in it is an hour of numbers.
+
+So: **files, under the XDG directories**, split by what the data is.
+
+| what | where | how |
+| --- | --- | --- |
+| settings, saved views | `$XDG_CONFIG_HOME/io.github.forinda.melocal` | `zui.Persisted`, versioned JSON |
+| activity log | `$XDG_STATE_HOME/io.github.forinda.melocal` | append-only lines |
+| recent metrics | memory only | ring buffer, never written |
+
+`config` and `state` are different directories on purpose, and
+`zui.paths` already tells them apart: settings are what somebody would
+carry to another machine, the activity log is history of this one.
+
+Settings are `zui.Persisted` rather than a format of our own, which was
+the laziest thing that was also the most correct. It already does
+versioned JSON with an upgrade chain, writes through a temporary file
+that is synced and renamed so a crash leaves the old file or the new one,
+renames a file that does not read to `.broken` and carries on from the
+defaults, refuses to write over a file from a newer version, and batches
+saves onto the frame clock and a worker so frames never wait for the
+disk. Writing that again would have been worse, and writing less than
+that would have been a config file people lose.
+
+The app id is `io.github.forinda.melocal`, because `zui.paths` requires
+reverse DNS of a name it turns into a directory. The window's title is
+still `melocal`.
+
+**Live state is never written here.** Delete this and melocal forgets how
+the window was arranged and what it has done, never what is running. That
+is what makes the store safe to delete, and it is why the engine's own
+data has no home in it.
+
 ## The shell
 
 `view/App.zig` builds the window's furniture with zui's own widgets, not
