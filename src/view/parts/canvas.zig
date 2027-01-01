@@ -30,6 +30,7 @@ const Graph = @import("../../graph/Graph.zig");
 const links = @import("links.zig");
 const layout = @import("layout.zig");
 const status_look = @import("status.zig");
+const model = @import("../../graph/model.zig");
 
 const Ui = zui.builder.Ui(App);
 const Rect = zui.DrawList.Rect;
@@ -39,6 +40,8 @@ const Rect = zui.DrawList.Rect;
 pub const Box = layout.Box;
 pub const Placement = layout.Placement;
 pub const place = layout.place;
+pub const placeSome = layout.placeSome;
+pub const Collapsed = layout.Collapsed;
 pub const Memory = layout.Memory;
 pub const node_w = layout.node_w;
 pub const node_h = layout.node_h;
@@ -71,6 +74,19 @@ pub const View = struct {
     zoom: f32 = 1,
     /// Which box the pointer is over, and which is picked.
     hover: ?usize = null,
+    /// Which link the pointer is over, for its explanation (#23).
+    hovered_link: ?usize = null,
+    /// A group whose title was pressed, for the app to fold or open.
+    ///
+    /// Left for the next frame rather than done on the spot, because
+    /// laying the map out again frees the very placement this frame is
+    /// reading from.
+    ///
+    /// Copied into a buffer of its own, not borrowed: a group's name
+    /// lives in the graph's arena, and a relist between the press and
+    /// the next frame would free it under us.
+    toggle: ?[]const u8 = null,
+    toggle_buf: [max_group_name]u8 = undefined,
     selected: ?usize = null,
     /// A press being held, for panning by drag.
     panning: bool = false,
@@ -78,6 +94,13 @@ pub const View = struct {
     /// Set once, so a map is framed the first time it is drawn rather
     /// than starting at an arbitrary corner.
     framed: bool = false,
+
+    /// Remembers a group to fold, copying its name.
+    pub fn askToggle(v: *View, name: []const u8) void {
+        if (name.len == 0 or name.len > v.toggle_buf.len) return;
+        @memcpy(v.toggle_buf[0..name.len], name);
+        v.toggle = v.toggle_buf[0..name.len];
+    }
 
     /// Puts the whole graph in view, with a margin.
     pub fn fit(v: *View, p: *const Placement, rect: Rect, scale: f32) void {
@@ -252,6 +275,85 @@ fn boxOfId(p: *const Placement, g: *const Graph, id: []const u8) ?usize {
     return p.boxOfNode(node);
 }
 
+/// How an edge is drawn, and why.
+const LineLook = struct {
+    color: zui.Color,
+    width: f32,
+    dashed: bool,
+};
+
+fn lineLook(g: *const Graph, edge: anytype, f: *const zui.Ui.Frame) LineLook {
+    // A link touching something that is not running is drawn in that
+    // thing's colour, so a broken path is visible as a path rather than
+    // as two unrelated red boxes.
+    const broken = endIsBad(g, edge.from) or endIsBad(g, edge.to);
+    const base = @max(1, f.scale);
+    if (edge.confidence == .inferred) {
+        return .{
+            .color = if (broken) f.theme.colors.invalid else links.guess_color,
+            .width = base,
+            .dashed = true,
+        };
+    }
+    return .{
+        .color = if (broken) f.theme.colors.invalid else f.theme.colors.border,
+        .width = if (broken) base * 2 else base,
+        .dashed = false,
+    };
+}
+
+fn endIsBad(g: *const Graph, id: []const u8) bool {
+    const node = g.by_id.get(id) orelse return true;
+    return g.nodes.items[node].status.isBad();
+}
+
+/// The furthest a pointer may be from a line and still be on it, in
+/// pixels: a line one pixel wide is impossible to hit exactly.
+pub const line_grab = 6;
+
+/// The link under a point, or null.
+///
+/// Distance to each segment. Linear in the links, which is fine at the
+/// few hundred a machine has, and unlike the nodes there is no grid:
+/// a line is not in one cell.
+pub fn linkAt(g: *const Graph, p: *const Placement, v: *const View, rect: Rect, scale: f32, at: Point) ?usize {
+    var best: ?usize = null;
+    var best_d: f32 = line_grab * scale;
+    for (g.edges.items, 0..) |edge, n| {
+        const a = g.by_id.get(edge.from) orelse continue;
+        const b = g.by_id.get(edge.to) orelse continue;
+        const ba = p.boxOfNode(a) orelse continue;
+        const bb = p.boxOfNode(b) orelse continue;
+        const from = centre(v, rect, scale, p.boxes.items[ba]);
+        const to = centre(v, rect, scale, p.boxes.items[bb]);
+        const d = distanceToSegment(at, from, to);
+        if (d < best_d) {
+            best_d = d;
+            best = n;
+        }
+    }
+    return best;
+}
+
+/// How far a point is from a line segment.
+fn distanceToSegment(at: Point, from: zui.DrawList.Point, to: zui.DrawList.Point) f32 {
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    const len2 = dx * dx + dy * dy;
+    if (len2 == 0) return @sqrt((at.x - from.x) * (at.x - from.x) + (at.y - from.y) * (at.y - from.y));
+    // How far along the segment the nearest point is, kept on it.
+    var t = ((at.x - from.x) * dx + (at.y - from.y) * dy) / len2;
+    t = std.math.clamp(t, 0, 1);
+    const px = from.x + t * dx;
+    const py = from.y + t * dy;
+    return @sqrt((at.x - px) * (at.x - px) + (at.y - py) * (at.y - py));
+}
+
+/// The longest group name that can be remembered for folding. A
+/// Compose project name is far shorter; a longer one is simply not
+/// foldable rather than a reason to allocate in the draw path.
+pub const max_group_name = 128;
+
 /// How long a dash is, and the gap after it, in pixels.
 pub const dash_len = 6;
 pub const dash_gap = 4;
@@ -342,12 +444,23 @@ fn input(
         }
     }
 
-    // A press picks what is under it, and starts a pan.
+    // A press picks what is under it, and starts a pan. On a group's
+    // own title bar it folds the group instead: that strip is the one
+    // part of a group box that is not a node, so it is the one place a
+    // click can mean something about the group as a whole.
     if (i.pressed) {
         const at = toDoc(v, rect, f.scale, i.pressed_at);
-        v.selected = p.hit(at[0], at[1]);
-        v.panning = true;
-        v.last = i.pressed_at;
+        if (p.hit(at[0], at[1])) |box| {
+            v.selected = box;
+            v.panning = true;
+            v.last = i.pressed_at;
+        } else if (titleAt(p, v, rect, f.scale, i.pressed_at)) |name| {
+            v.askToggle(name);
+        } else {
+            v.selected = null;
+            v.panning = true;
+            v.last = i.pressed_at;
+        }
     }
     if (v.panning) {
         if (f.pointer) |pt| {
@@ -364,6 +477,14 @@ fn input(
         const at = toDoc(v, rect, f.scale, pt);
         break :hover p.hit(at[0], at[1]);
     } else null;
+
+    // And which link, but only where there is no node under the
+    // pointer: a box is the thing somebody means to point at, and a
+    // line passing behind it is not.
+    v.hovered_link = if (v.hover == null and f.pointer != null)
+        linkAt(g, p, v, rect, f.scale, f.pointer.?)
+    else
+        null;
 
     // Keys, for someone who is not using a pointer at all.
     //
@@ -408,6 +529,15 @@ fn input(
                 if (alongEdge(p, g, from, null)) |next| {
                     v.selected = next;
                     keys_moved = true;
+                }
+            },
+            // Folds the project the selection is in, so this is not a
+            // thing only a pointer can do.
+            .c => if (v.selected) |sel| {
+                if (sel < p.boxes.items.len) {
+                    const box = p.boxes.items[sel];
+                    const name = box.group orelse g.nodes.items[box.node].group;
+                    if (name) |it| v.askToggle(it);
                 }
             },
             .f, .@"0" => v.fit(p, rect, f.scale),
@@ -490,20 +620,39 @@ fn paint(
         }
     }
 
+    // Each project is described as well as drawn: a box somebody can
+    // fold has to be findable without seeing it, and `expanded` is
+    // what says which way round it currently is.
+    for (p.groups.items) |group| {
+        const r = toScreen(v, rect, f.scale, .{ .node = 0, .x = group.x, .y = group.y, .w = group.w, .h = group.h });
+        try f.describe(.{
+            .role = .group,
+            .label = group.name,
+            .expandable = true,
+            .expanded = true,
+            .bounds = r,
+        });
+    }
+
     // Links next, so a box is drawn over them rather than under.
-    for (g.edges.items) |edge| {
+    for (g.edges.items, 0..) |edge, n| {
         const a = boxOfId(p, g, edge.from) orelse continue;
         const b = boxOfId(p, g, edge.to) orelse continue;
-        try f.draw(.{
-            .line = .{
-                .from = centre(v, rect, f.scale, p.boxes.items[a]),
-                .to = centre(v, rect, f.scale, p.boxes.items[b]),
-                .width = @max(1, f.scale),
-                // A guess looks like a guess here too. #23 makes it a dashed
-                // stroke; until there is one, amber has to carry it.
-                .color = if (edge.confidence == .inferred) links.guess_color else f.theme.colors.border,
-            },
-        });
+        const from = centre(v, rect, f.scale, p.boxes.items[a]);
+        const to = centre(v, rect, f.scale, p.boxes.items[b]);
+        const line = lineLook(g, edge, f);
+        const hot = v.hovered_link == n;
+        const width = if (hot) line.width * 2 else line.width;
+
+        // Solid when the engine says so, dashed when melocal worked it
+        // out. The difference has to be visible without reading the
+        // colour, because a guess being mistaken for a fact is the
+        // worst thing this map can do.
+        if (line.dashed) {
+            try dashedLine(f, from, to, width, line.color, f.scale);
+        } else {
+            try f.draw(.{ .line = .{ .from = from, .to = to, .width = width, .color = line.color } });
+        }
     }
 
     const t = @max(1, @round(2 * f.scale));
@@ -514,7 +663,10 @@ fn paint(
         if (r.x + r.w < rect.x or r.y + r.h < rect.y or r.x > rect.x + rect.w or r.y > rect.y + rect.h) continue;
 
         const node = g.nodes.items[box.node];
-        const look = status_look.look(node.status);
+        // A folded box reports the worst of what it stands for, not the
+        // state of whichever member happened to be first: a project
+        // with one failed container in it is not a healthy project.
+        const look = status_look.look(if (box.stands_for > 1) worstIn(g, p, n) else node.status);
         const look_color = look.color(f.theme);
         const radius = @max(2, 4 * f.scale);
 
@@ -572,13 +724,15 @@ fn paint(
                 .y = r.y + 4 * f.scale,
                 .w = text_w,
                 .h = @min(r.h, name_floor * f.scale),
-            }, node.name, .{ .color = f.theme.colors.text });
+            }, if (box.group) |name| name else node.name, .{ .color = f.theme.colors.text });
         }
         if (r.h > caption_floor * f.scale and text_w > 0) {
             // What it is when nothing is wrong, and what is wrong when
             // something is: a reason belongs on the map, not only in
             // the panel, because the map is where somebody is looking.
-            const under: []const u8 = if (node.status.isBad())
+            const under: []const u8 = if (box.stands_for > 1)
+                foldedLine(f, g, p, n, box)
+            else if (node.status.isBad())
                 if (node.reason) |why| why else look.word
             else
                 node.kind;
@@ -606,6 +760,15 @@ fn paint(
                 .width = t,
                 .radius = .all(@max(2, 6 * f.scale)),
             } });
+        }
+    }
+
+    // The hovered link's own words, by the pointer. A dashed line says
+    // that melocal guessed; this says what it guessed from, which is
+    // the thing somebody needs in order to disagree with it.
+    if (v.hovered_link) |n| {
+        if (n < g.edges.items.len and f.pointer != null) {
+            try explain(f, rect, f.pointer.?, g, g.edges.items[n]);
         }
     }
 
@@ -645,11 +808,19 @@ fn paint(
         said += 1;
 
         const node = g.nodes.items[box.node];
-        const look = status_look.look(node.status);
+        // A folded box reports the worst of what it stands for, not the
+        // state of whichever member happened to be first: a project
+        // with one failed container in it is not a healthy project.
+        const look = status_look.look(if (box.stands_for > 1) worstIn(g, p, n) else node.status);
         const joined = linkCount(g, p, n);
         try f.describe(.{
             .role = .list_item,
-            .label = ui_text(f, node, look.word, joined),
+            .label = if (box.group) |name|
+                std.fmt.allocPrint(f.arena, "{s}, project, {s}", .{ name, foldedLine(f, g, p, n, box) }) catch name
+            else
+                ui_text(f, node, look.word, joined),
+            .expandable = box.group != null,
+            .expanded = false,
             .value = if (node.status.isBad()) (node.reason orelse "") else "",
             .selected = v.selected == n,
             .invalid = node.status.isBad(),
@@ -690,4 +861,89 @@ fn describe(f: *zui.Ui.Frame, id: Id, rect: Rect, text: []const u8) !void {
         .h = zui.widgets.controlHeight(f),
     }, text, .{ .color = f.theme.colors.text_muted });
     try f.describe(.{ .id = id, .role = .image, .label = "The map", .value = text, .bounds = rect });
+}
+
+/// A small panel by the pointer saying what a link is and why it is
+/// drawn.
+fn explain(f: *zui.Ui.Frame, rect: Rect, at: Point, g: *const Graph, edge: anytype) !void {
+    const from = if (g.by_id.get(edge.from)) |n| g.nodes.items[n].name else edge.from;
+    const to = if (g.by_id.get(edge.to)) |n| g.nodes.items[n].name else edge.to;
+    const line1 = std.fmt.allocPrint(f.arena, "{s} {t} {s}", .{ from, edge.kind, to }) catch return;
+    const line2 = switch (edge.confidence) {
+        .declared => edge.evidence,
+        .observed => edge.evidence,
+        // Said in words, because a dashed line is only a convention and
+        // nobody should have to know it to be warned.
+        .inferred => std.fmt.allocPrint(f.arena, "a guess: {s}", .{edge.evidence}) catch edge.evidence,
+    };
+
+    const pad = 8 * f.scale;
+    const row = zui.widgets.controlHeight(f);
+    const w = @min(rect.w - 2 * pad, 360 * f.scale);
+    const h = row * 2 + 2 * pad;
+
+    // Kept inside the canvas, and below-right of the pointer unless
+    // there is no room there.
+    var x = at.x + 12 * f.scale;
+    var y = at.y + 12 * f.scale;
+    if (x + w > rect.x + rect.w) x = at.x - w - 12 * f.scale;
+    if (y + h > rect.y + rect.h) y = at.y - h - 12 * f.scale;
+    x = std.math.clamp(x, rect.x, rect.x + rect.w - w);
+    y = std.math.clamp(y, rect.y, rect.y + rect.h - h);
+
+    const panel: Rect = .{ .x = x, .y = y, .w = w, .h = h };
+    try f.draw(.{ .rect = .{ .bounds = panel, .color = f.theme.colors.surface, .radius = .all(4 * f.scale) } });
+    try f.draw(.{ .border = .{
+        .bounds = panel,
+        .color = f.theme.colors.border,
+        .width = @max(1, f.scale),
+        .radius = .all(4 * f.scale),
+    } });
+    try zui.widgets.labelDraw(f, .{ .x = x + pad, .y = y + pad, .w = w - 2 * pad, .h = row }, line1, .{
+        .color = f.theme.colors.text,
+    });
+    try zui.widgets.labelDraw(f, .{ .x = x + pad, .y = y + pad + row, .w = w - 2 * pad, .h = row }, line2, .{
+        .role = .caption,
+        .color = if (edge.confidence == .inferred) links.guess_color else f.theme.colors.text_muted,
+    });
+}
+
+/// The worst status among the nodes a box stands for.
+fn worstIn(g: *const Graph, p: *const Placement, box: usize) model.Status {
+    var out: model.Status = .ok;
+    for (p.of_node.items, 0..) |b, node| {
+        if (b != box) continue;
+        out = status_look.worst(out, g.nodes.items[node].status);
+    }
+    return out;
+}
+
+/// What a folded box says under its name: a group's health, or how many
+/// replicas were folded into it.
+fn foldedLine(f: *zui.Ui.Frame, g: *const Graph, p: *const Placement, box: usize, b: Box) []const u8 {
+    if (b.group != null) {
+        var counts: status_look.Counts = .{};
+        for (p.of_node.items, 0..) |at, node| {
+            if (at != box) continue;
+            counts.total += 1;
+            counts.bad += @intFromBool(g.nodes.items[node].status.isBad());
+        }
+        const buf = f.arena.alloc(u8, 64) catch return "collapsed";
+        return status_look.summary(buf, counts);
+    }
+    return std.fmt.allocPrint(f.arena, "{d} replicas", .{b.stands_for}) catch "replicas";
+}
+
+/// The height of a group's title strip, in document units: the part of
+/// a group box that is not its contents.
+pub const title_h = group_title;
+const group_title = layout.group_pad;
+
+/// The group whose title strip is under a pixel, if any.
+pub fn titleAt(p: *const Placement, v: *const View, rect: Rect, scale: f32, at: Point) ?[]const u8 {
+    for (p.groups.items) |group| {
+        const r = toScreen(v, rect, scale, .{ .node = 0, .x = group.x, .y = group.y, .w = group.w, .h = group_title });
+        if (at.x >= r.x and at.x < r.x + r.w and at.y >= r.y and at.y < r.y + r.h) return group.name;
+    }
+    return null;
 }

@@ -562,3 +562,191 @@ test "five hundred nodes lay out inside a frame" {
     try testing.expect(cold_ns < budget);
     try testing.expect(warm_ns < budget);
 }
+
+// ---------------------------------------------------------------------
+// Folding: collapsed groups and too many replicas (#23).
+
+/// Marks `names` collapsed, for `placeSome`.
+fn folded(gpa: std.mem.Allocator, set: *std.StringHashMapUnmanaged(void), names: []const []const u8) !void {
+    for (names) |n| try set.put(gpa, n, {});
+}
+
+test "a collapsed project is one node standing for all of it" {
+    const gpa = testing.allocator;
+    var g: Graph = .init(gpa);
+    defer g.deinit();
+    try aMachine(&g, 5);
+
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+
+    var set: std.StringHashMapUnmanaged(void) = .empty;
+    defer set.deinit(gpa);
+    try folded(gpa, &set, &.{"shop"});
+
+    var p = try subject.placeSome(gpa, &g, &memory, .{ .names = &set });
+    defer p.deinit(gpa);
+
+    // Four shop containers become one box that says so; blog's three
+    // are untouched.
+    var shop_boxes: usize = 0;
+    var stands_for: usize = 0;
+    for (p.boxes.items) |box| {
+        const area = g.nodes.items[box.node].group orelse continue;
+        if (!std.mem.eql(u8, area, "shop")) continue;
+        shop_boxes += 1;
+        stands_for = box.stands_for;
+        try testing.expectEqualStrings("shop", box.group.?);
+    }
+    try testing.expectEqual(@as(usize, 1), shop_boxes);
+    try testing.expectEqual(@as(usize, 4), stands_for);
+
+    // And every folded node still points at the box standing for it,
+    // so a link to one of them has somewhere to land.
+    for (g.nodes.items, 0..) |node, i| {
+        const area = node.group orelse continue;
+        if (!std.mem.eql(u8, area, "shop")) continue;
+        const box = p.boxOfNode(i) orelse return error.NoBox;
+        try testing.expectEqualStrings("shop", p.boxes.items[box].group.?);
+    }
+}
+
+test "collapsing a project and opening it again moves nothing" {
+    const gpa = testing.allocator;
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+
+    var set: std.StringHashMapUnmanaged(void) = .empty;
+    defer set.deinit(gpa);
+
+    var was: std.ArrayList([2]f32) = .empty;
+    defer was.deinit(gpa);
+    var keys: std.ArrayList([]const u8) = .empty;
+    defer {
+        for (keys.items) |k| gpa.free(k);
+        keys.deinit(gpa);
+    }
+
+    var g: Graph = .init(gpa);
+    defer g.deinit();
+    try aMachine(&g, 9);
+
+    {
+        var p = try subject.placeSome(gpa, &g, &memory, .{ .names = &set });
+        defer p.deinit(gpa);
+        for (p.boxes.items) |box| {
+            try keys.append(gpa, try gpa.dupe(u8, g.nodes.items[box.node].layout_key));
+            try was.append(gpa, .{ box.x, box.y });
+        }
+    }
+
+    // Folded...
+    try folded(gpa, &set, &.{"shop"});
+    {
+        var p = try subject.placeSome(gpa, &g, &memory, .{ .names = &set });
+        defer p.deinit(gpa);
+        // Everything outside the folded project is exactly where it
+        // was: a collapsed group keeps the room it had, which is what
+        // makes this free of any jump.
+        for (keys.items, was.items) |key, old| {
+            const box = boxFor(&p, &g, key) orelse continue;
+            if (box.group != null) continue;
+            try testing.expectEqual(old[0], box.x);
+            try testing.expectEqual(old[1], box.y);
+        }
+    }
+
+    // ...and open again, back to exactly the first layout.
+    _ = set.remove("shop");
+    {
+        var p = try subject.placeSome(gpa, &g, &memory, .{ .names = &set });
+        defer p.deinit(gpa);
+        try testing.expectEqual(keys.items.len, p.boxes.items.len);
+        for (keys.items, was.items) |key, old| {
+            const box = boxFor(&p, &g, key) orelse return error.NodeVanished;
+            try testing.expectEqual(old[0], box.x);
+            try testing.expectEqual(old[1], box.y);
+        }
+    }
+}
+
+test "more than five replicas become one node with a count" {
+    const gpa = testing.allocator;
+    var g: Graph = .init(gpa);
+    defer g.deinit();
+
+    // Seven containers of one service: same layout key, different ids,
+    // which is exactly what a scaled Compose service looks like.
+    for (0..7) |i| {
+        var id: [32]u8 = undefined;
+        try add(&g, "shop/web", "container", "shop", try std.fmt.bufPrint(&id, "c-web-{d}", .{i}));
+    }
+    // And one of something else, to be sure only the replicas fold.
+    try add(&g, "shop/db", "container", "shop", "c-db");
+
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var p = try subject.place(gpa, &g, &memory);
+    defer p.deinit(gpa);
+
+    try testing.expectEqual(@as(usize, 2), p.boxes.items.len);
+    for (p.boxes.items) |box| {
+        const key = g.nodes.items[box.node].layout_key;
+        if (std.mem.eql(u8, key, "shop/web")) {
+            try testing.expectEqual(@as(usize, 7), box.stands_for);
+        } else {
+            try testing.expectEqual(@as(usize, 1), box.stands_for);
+        }
+    }
+}
+
+test "five replicas are all drawn, because five is worth seeing" {
+    const gpa = testing.allocator;
+    var g: Graph = .init(gpa);
+    defer g.deinit();
+    for (0..subject.replicas_shown) |i| {
+        var id: [32]u8 = undefined;
+        try add(&g, "shop/web", "container", "shop", try std.fmt.bufPrint(&id, "c-web-{d}", .{i}));
+    }
+
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var p = try subject.place(gpa, &g, &memory);
+    defer p.deinit(gpa);
+
+    // The boundary, asserted on purpose: the rule is more than five,
+    // not five or more.
+    try testing.expectEqual(subject.replicas_shown, p.boxes.items.len);
+    for (p.boxes.items) |box| try testing.expectEqual(@as(usize, 1), box.stands_for);
+}
+
+test "every node points at a box, folded or not" {
+    const gpa = testing.allocator;
+    var g: Graph = .init(gpa);
+    defer g.deinit();
+    for (0..9) |i| {
+        var id: [32]u8 = undefined;
+        try add(&g, "shop/web", "container", "shop", try std.fmt.bufPrint(&id, "c-web-{d}", .{i}));
+    }
+    try aMachine(&g, 3);
+
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var set: std.StringHashMapUnmanaged(void) = .empty;
+    defer set.deinit(gpa);
+    try folded(gpa, &set, &.{"blog"});
+
+    var p = try subject.placeSome(gpa, &g, &memory, .{ .names = &set });
+    defer p.deinit(gpa);
+
+    // Nothing is left without a box: an edge ending on a node that
+    // points nowhere is an edge that silently disappears.
+    for (g.nodes.items, 0..) |node, i| {
+        if (node.id.len == 0) continue;
+        const box = p.boxOfNode(i) orelse {
+            std.debug.print("\n{s} points at no box\n", .{node.layout_key});
+            return error.Unplaced;
+        };
+        try testing.expect(box < p.boxes.items.len);
+    }
+}

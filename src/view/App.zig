@@ -148,6 +148,11 @@ placement: ?canvas_part.Placement = null,
 layout_memory: ?canvas_part.Memory = null,
 /// Where the map is being looked at from.
 view: canvas_part.View = .{},
+/// Which projects are folded into one node (#23).
+///
+/// By name rather than by index, so folding survives a relist: the
+/// point of collapsing a project is that it stays collapsed.
+collapsed: std.StringHashMapUnmanaged(void) = .empty,
 /// Which link the panel is showing, as an index into `graph.edges`.
 /// `zui.widgets.list` writes this itself when a row is clicked or the
 /// keys move, so there is no message for it. Reset by every relist,
@@ -272,6 +277,9 @@ pub fn deinit(app: *App) void {
     if (app.graph) |*g| g.deinit();
     if (app.placement) |*p| p.deinit(app.gpa);
     if (app.layout_memory) |*m| m.deinit();
+    var folded = app.collapsed.keyIterator();
+    while (folded.next()) |name| app.gpa.free(name.*);
+    app.collapsed.deinit(app.gpa);
     if (app.engine.len != 0 or app.engine.up) app.docker.deinit();
     app.* = undefined;
 }
@@ -378,7 +386,12 @@ pub fn relist(app: *App) void {
     // Laid out before the swap, so a failure here leaves the old
     // snapshot and its placement alone rather than half-replacing them.
     if (app.layout_memory == null) app.layout_memory = .init(app.gpa);
-    const next_placement = canvas_part.place(app.gpa, &next, &app.layout_memory.?) catch {
+    const next_placement = canvas_part.placeSome(
+        app.gpa,
+        &next,
+        &app.layout_memory.?,
+        .{ .names = &app.collapsed },
+    ) catch {
         next.deinit();
         return;
     };
@@ -644,6 +657,14 @@ pub fn build(app: *App, f: *zui.Ui.Frame) !void {
     // clock as everything else.
     app.last_frame_ms = f.time_ms;
 
+    // A group whose title was pressed last frame. Done here rather
+    // than where the press was seen, because laying the map out again
+    // frees the very placement that frame was still reading from.
+    if (app.view.toggle) |name| {
+        app.view.toggle = null;
+        app.toggleGroup(name);
+    }
+
     app.reconnect(f);
     app.followEngine(f);
     app.saveSettings(f);
@@ -837,3 +858,38 @@ const Seen = struct {
         seen.app.last_event_len = written.len;
     }
 };
+
+/// Folds a project into one node, or opens it again, and lays the map
+/// out afresh so the change is on screen now rather than at the next
+/// relist.
+///
+/// A collapsed group keeps the room it had, so opening it again moves
+/// nothing: see `layout.placeSome`.
+pub fn toggleGroup(app: *App, name: []const u8) void {
+    if (app.collapsed.fetchRemove(name)) |gone| {
+        app.gpa.free(gone.key);
+    } else {
+        const copy = app.gpa.dupe(u8, name) catch return;
+        app.collapsed.put(app.gpa, copy, {}) catch {
+            app.gpa.free(copy);
+            return;
+        };
+    }
+    app.relayout();
+}
+
+/// Lays the current snapshot out again, without listing the engine.
+pub fn relayout(app: *App) void {
+    const g = app.snapshot() orelse return;
+    if (app.layout_memory == null) app.layout_memory = .init(app.gpa);
+    const next = canvas_part.placeSome(
+        app.gpa,
+        g,
+        &app.layout_memory.?,
+        .{ .names = &app.collapsed },
+    ) catch return;
+    if (app.placement) |*old| old.deinit(app.gpa);
+    app.placement = next;
+    app.view.hover = null;
+    app.view.hovered_link = null;
+}

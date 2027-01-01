@@ -90,7 +90,11 @@ pub fn look(s: Status) Look {
     return switch (s) {
         // A healthy thing says nothing: a map where everything is fine
         // should be quiet, or the marks that matter do not stand out.
-        .ok => .{ .word = "running", .glyph = "", .stroke = .thin, .tone = .ok },
+        // "ok", not "running": most of what is on the map is a volume,
+        // an image or a path on disk, and none of those run. A screen
+        // reader saying "/etc/coredns/Corefile, bind, running" is
+        // saying something untrue.
+        .ok => .{ .word = "ok", .glyph = "", .stroke = .thin, .tone = .ok },
         .pending => .{ .word = "starting", .glyph = "~", .stroke = .dashed, .tone = .warn },
         .warning => .{ .word = "warning", .glyph = "!", .stroke = .heavy, .tone = .warn },
         .failed => .{ .word = "failed", .glyph = "x", .stroke = .heavy, .tone = .bad },
@@ -107,6 +111,10 @@ pub fn look(s: Status) Look {
 ///
 /// Worst first, because the reason somebody looks at a collapsed
 /// project is to find out whether anything in it is wrong.
+///
+/// "running" is right here where it would be wrong on a single node:
+/// only containers carry a group, so everything being counted is a
+/// thing that either runs or does not.
 pub fn summary(buf: []u8, counts: Counts) []const u8 {
     if (counts.total == 0) return "empty";
     if (counts.bad > 0) {

@@ -10,7 +10,8 @@ const subject = melocal.view.canvas;
 const Graph = melocal.graph.Graph;
 const graphmodel = melocal.graph.model;
 
-const Rect = @import("zui").DrawList.Rect;
+const zui = @import("zui");
+const Rect = zui.DrawList.Rect;
 
 /// A graph of `n` plain container nodes.
 fn someNodes(g: *Graph, n: usize) !void {
@@ -557,4 +558,137 @@ test "following links from one node goes round rather than stopping" {
     const c = subject.alongEdge(&p, &g, hub, b).?;
     try testing.expect(a != b and b != c and a != c);
     try testing.expectEqual(@as(?usize, a), subject.alongEdge(&p, &g, hub, c));
+}
+
+// ---------------------------------------------------------------------
+// Finding a link under the pointer (#23).
+
+test "the pointer finds the link it is on, and nothing where there is none" {
+    const gpa = testing.allocator;
+    var g: Graph = .init(gpa);
+    defer g.deinit();
+    try someNodes(&g, 6);
+    try g.link(.{
+        .from = "container:0",
+        .to = "container:5",
+        .kind = .calls,
+        .confidence = .inferred,
+        .evidence = "env DATABASE_URL names db",
+    });
+
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var p = try subject.place(gpa, &g, &memory);
+    defer p.deinit(gpa);
+
+    const rect: Rect = .{ .x = 0, .y = 0, .w = 900, .h = 700 };
+    var v: subject.View = .{};
+    v.fit(&p, rect, 1);
+
+    const a = p.boxOfNode(g.by_id.get("container:0").?).?;
+    const b = p.boxOfNode(g.by_id.get("container:5").?).?;
+    const from = subject.toScreen(&v, rect, 1, p.boxes.items[a]);
+    const to = subject.toScreen(&v, rect, 1, p.boxes.items[b]);
+
+    // Halfway along the line between the two box centres.
+    const mid: zui.Event.Point = .{
+        .x = (from.x + from.w / 2 + to.x + to.w / 2) / 2,
+        .y = (from.y + from.h / 2 + to.y + to.h / 2) / 2,
+    };
+    try testing.expectEqual(@as(?usize, 0), subject.linkAt(&g, &p, &v, rect, 1, mid));
+
+    // Well off the line, nothing. A link that answered everywhere
+    // would put an explanation on screen whenever the pointer moved.
+    //
+    // Sideways, not along: these two sit in the same column, so the
+    // line between them is vertical and moving down it stays on it.
+    const away: zui.Event.Point = .{ .x = mid.x + 200, .y = mid.y };
+    try testing.expectEqual(@as(?usize, null), subject.linkAt(&g, &p, &v, rect, 1, away));
+}
+
+test "a link is grabbable without hitting it exactly" {
+    const gpa = testing.allocator;
+    var g: Graph = .init(gpa);
+    defer g.deinit();
+    try someNodes(&g, 4);
+    try g.link(.{
+        .from = "container:0",
+        .to = "container:3",
+        .kind = .calls,
+        .confidence = .declared,
+        .evidence = "made up for the test",
+    });
+
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var p = try subject.place(gpa, &g, &memory);
+    defer p.deinit(gpa);
+
+    const rect: Rect = .{ .x = 0, .y = 0, .w = 900, .h = 700 };
+    var v: subject.View = .{};
+    v.fit(&p, rect, 1);
+
+    const a = p.boxes.items[p.boxOfNode(g.by_id.get("container:0").?).?];
+    const b = p.boxes.items[p.boxOfNode(g.by_id.get("container:3").?).?];
+    const ra = subject.toScreen(&v, rect, 1, a);
+    const rb = subject.toScreen(&v, rect, 1, b);
+    const mid_x = (ra.x + ra.w / 2 + rb.x + rb.w / 2) / 2;
+    const mid_y = (ra.y + ra.h / 2 + rb.y + rb.h / 2) / 2;
+
+    // A line a pixel wide cannot be clicked exactly, so there is a
+    // grab distance; just inside it hits, well outside it does not.
+    const near: zui.Event.Point = .{ .x = mid_x + 2, .y = mid_y };
+    try testing.expectEqual(@as(?usize, 0), subject.linkAt(&g, &p, &v, rect, 1, near));
+
+    const far: zui.Event.Point = .{ .x = mid_x + subject.line_grab * 4, .y = mid_y + subject.line_grab * 4 };
+    try testing.expectEqual(@as(?usize, null), subject.linkAt(&g, &p, &v, rect, 1, far));
+}
+
+test "with no links, nothing is ever under the pointer" {
+    const gpa = testing.allocator;
+    var g: Graph = .init(gpa);
+    defer g.deinit();
+    try someNodes(&g, 3);
+
+    var memory: subject.Memory = .init(gpa);
+    defer memory.deinit();
+    var p = try subject.place(gpa, &g, &memory);
+    defer p.deinit(gpa);
+
+    const rect: Rect = .{ .x = 0, .y = 0, .w = 900, .h = 700 };
+    var v: subject.View = .{};
+    v.fit(&p, rect, 1);
+
+    var y: f32 = 0;
+    while (y < rect.h) : (y += 37) {
+        var x: f32 = 0;
+        while (x < rect.w) : (x += 41) {
+            try testing.expectEqual(
+                @as(?usize, null),
+                subject.linkAt(&g, &p, &v, rect, 1, .{ .x = x, .y = y }),
+            );
+        }
+    }
+}
+
+test "asking to fold a group copies its name rather than borrowing it" {
+    var v: subject.View = .{};
+
+    // The name on the map lives in the graph's arena, which a relist
+    // frees. This is the copy that makes a press safe to act on a
+    // frame later.
+    {
+        var scratch: [16]u8 = undefined;
+        @memcpy(scratch[0..4], "shop");
+        v.askToggle(scratch[0..4]);
+        @memset(&scratch, 'x');
+    }
+    try testing.expectEqualStrings("shop", v.toggle.?);
+
+    // A name too long to keep is simply not foldable, rather than a
+    // buffer overrun or an allocation in the draw path.
+    const huge: []const u8 = &(@as([subject.max_group_name + 1]u8, @splat(@as(u8, 110))));
+    v.toggle = null;
+    v.askToggle(huge);
+    try testing.expectEqual(@as(?[]const u8, null), v.toggle);
 }

@@ -48,6 +48,11 @@ pub const max_rows = 12;
 pub const group_pad = 28;
 pub const group_gap = 48;
 
+/// More nodes than this sharing one layout key are drawn as one node
+/// with a count. Five replicas of a service are worth seeing; fifty are
+/// a wall that hides everything else.
+pub const replicas_shown = 5;
+
 /// The most keys remembered. Past it new keys are placed but not
 /// remembered, so they may move later; a few thousand nodes is already
 /// far past what this is for.
@@ -74,8 +79,15 @@ pub const Slot = struct {
 
 /// A placed node, in document units.
 pub const Box = struct {
-    /// Its index in the graph's `nodes`.
+    /// Its index in the graph's `nodes`. When `stands_for` is more than
+    /// one, this is the first of them and the rest are not drawn.
     node: usize,
+    /// How many nodes this box is drawn for: 1 normally, more when
+    /// replicas were folded together, and the whole group when it is
+    /// the collapsed form of one.
+    stands_for: usize = 1,
+    /// Set when this box is a whole group folded into one.
+    group: ?[]const u8 = null,
     x: f32,
     y: f32,
     w: f32,
@@ -271,12 +283,31 @@ fn byName(_: void, a: []const u8, b: []const u8) bool {
     return std.mem.order(u8, a, b) == .lt;
 }
 
+/// Which groups are folded into a single node.
+pub const Collapsed = struct {
+    names: *const std.StringHashMapUnmanaged(void),
+
+    pub fn holds(c: Collapsed, name: []const u8) bool {
+        return c.names.contains(name);
+    }
+
+    /// Nothing collapsed.
+    pub const none: Collapsed = .{ .names = &empty_set };
+};
+
+const empty_set: std.StringHashMapUnmanaged(void) = .empty;
+
 /// Lays the graph out, keeping what it can where it was.
 ///
 /// `memory` is read and written: it is what makes a second call on a
 /// slightly different graph leave the unchanged part alone. Pass a fresh
 /// one to lay out from nothing.
 pub fn place(gpa: std.mem.Allocator, g: *const Graph, memory: *Memory) !Placement {
+    return placeSome(gpa, g, memory, .none);
+}
+
+/// As `place`, with some groups folded into one node each.
+pub fn placeSome(gpa: std.mem.Allocator, g: *const Graph, memory: *Memory, collapsed: Collapsed) !Placement {
     var p: Placement = .{ .seq = g.seq };
     errdefer p.deinit(gpa);
 
@@ -296,7 +327,8 @@ pub fn place(gpa: std.mem.Allocator, g: *const Graph, memory: *Memory) !Placemen
         });
     }
     if (pending.items.len == 0) {
-        try finish(gpa, &p, g.nodes.items.len);
+        try p.of_node.ensureTotalCapacity(gpa, g.nodes.items.len);
+        for (0..g.nodes.items.len) |_| p.of_node.appendAssumeCapacity(Placement.unplaced);
         return p;
     }
 
@@ -449,25 +481,75 @@ pub fn place(gpa: std.mem.Allocator, g: *const Graph, memory: *Memory) !Placemen
         }
     }
 
-    // And now the boxes themselves.
+    // Everything is placed before anything is folded, so a group's
+    // size is the same whether it is collapsed or not. That is what
+    // makes expanding one again move nothing at all: collapsing hides
+    // detail, it does not reclaim the room, and the room is exactly
+    // what a jump would come from.
+    try p.of_node.ensureTotalCapacity(gpa, g.nodes.items.len);
+    for (0..g.nodes.items.len) |_| p.of_node.appendAssumeCapacity(Placement.unplaced);
+
+    // How many share each layout key, for the replica count.
+    var replicas: std.StringHashMapUnmanaged(usize) = .empty;
+    for (pending.items) |item| {
+        const e = try replicas.getOrPutValue(arena, item.key, 0);
+        e.value_ptr.* += 1;
+    }
+    // And how many are in each group, for a collapsed one.
+    var in_area: std.StringHashMapUnmanaged(usize) = .empty;
+    for (pending.items) |item| {
+        const e = try in_area.getOrPutValue(arena, item.area, 0);
+        e.value_ptr.* += 1;
+    }
+
+    // Which key or group has already been drawn once.
+    var drawn: std.StringHashMapUnmanaged(u32) = .empty;
+
     for (pending.items, 0..) |item, n| {
         const slot = slots[n];
         const area = origin.get(item.area).?;
+        const collapse_group = item.area.len > 0 and collapsed.holds(item.area);
+        const fold_replicas = !collapse_group and (replicas.get(item.key) orelse 1) > replicas_shown;
+
+        // A folded node is not drawn again; it points at the box that
+        // stands for it, so a link to it still has somewhere to go.
+        if (collapse_group or fold_replicas) {
+            const fold_key = if (collapse_group) item.area else item.key;
+            if (drawn.get(fold_key)) |box| {
+                p.of_node.items[item.node] = box;
+                continue;
+            }
+            try drawn.put(arena, fold_key, @intCast(p.boxes.items.len));
+        }
 
         var dx = column_x.get(slotKey(area_no.get(item.area).?, slot.layer, 0)).?;
         dx += @as(f32, @floatFromInt(slot.index / max_rows)) * Placement.cell_w;
         const dy = @as(f32, @floatFromInt(slot.index % max_rows)) * Placement.cell_h;
 
+        // A collapsed group's one node sits at the group's corner,
+        // where the eye already is, rather than wherever its first
+        // member happened to be slotted.
+        const at_x = if (collapse_group) area.x + group_pad else area.x + group_pad + dx;
+        const at_y = if (collapse_group) area.y + group_pad else area.y + group_pad + dy;
+
+        p.of_node.items[item.node] = @intCast(p.boxes.items.len);
         try p.boxes.append(gpa, .{
             .node = item.node,
-            .x = area.x + group_pad + dx,
-            .y = area.y + group_pad + dy,
+            .stands_for = if (collapse_group)
+                in_area.get(item.area) orelse 1
+            else if (fold_replicas)
+                replicas.get(item.key) orelse 1
+            else
+                1,
+            .group = if (collapse_group) item.area else null,
+            .x = at_x,
+            .y = at_y,
             .w = node_w,
             .h = node_h,
         });
     }
 
-    try finish(gpa, &p, g.nodes.items.len);
+    try finish(gpa, &p);
     return p;
 }
 
@@ -484,12 +566,12 @@ fn areaLayerKey(arena: std.mem.Allocator, area: []const u8, layer: u8) ![]const 
     return std.fmt.allocPrint(arena, "{s}\x00{d}", .{ area, layer });
 }
 
-/// Works out the bounds, the node index and the hit-test grid.
-fn finish(gpa: std.mem.Allocator, p: *Placement, nodes: usize) !void {
-    try p.of_node.ensureTotalCapacity(gpa, nodes);
-    for (0..nodes) |_| p.of_node.appendAssumeCapacity(Placement.unplaced);
-    for (p.boxes.items, 0..) |box, i| p.of_node.items[box.node] = @intCast(i);
-
+/// Works out the bounds and builds the hit-test grid.
+///
+/// The node index is filled in as the boxes are made, because a folded
+/// node points at the box standing for it rather than at one of its
+/// own, and only that loop knows which.
+fn finish(gpa: std.mem.Allocator, p: *Placement) !void {
     if (p.boxes.items.len == 0) return;
 
     var min_x: f32 = std.math.floatMax(f32);
