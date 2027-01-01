@@ -20,6 +20,7 @@ const infer = @import("../graph/infer.zig");
 const links = @import("parts/links.zig");
 const canvas_part = @import("parts/canvas.zig");
 const table_part = @import("parts/table.zig");
+const filter_part = @import("parts/filter.zig");
 
 const App = @This();
 
@@ -149,6 +150,14 @@ placement: ?canvas_part.Placement = null,
 layout_memory: ?canvas_part.Memory = null,
 /// Where the map is being looked at from.
 view: canvas_part.View = .{},
+/// What is being searched for, and what matches it (#28).
+///
+/// The text is bound to the search box; the mask is worked out from it
+/// once a frame at most and read by both views, so the map and the
+/// table can never disagree about what matches.
+filter_query: std.ArrayList(u8) = .empty,
+filter_mask: filter_part.Mask = .{},
+
 /// The table instead of the map (#24).
 ///
 /// Not a fallback: past a few hundred nodes it is the only one of the
@@ -288,6 +297,8 @@ pub fn deinit(app: *App) void {
     if (app.dismissals) |*store| store.deinit();
     if (app.log) |*log| log.close();
     app.palette_query.deinit(app.gpa);
+    app.filter_query.deinit(app.gpa);
+    app.filter_mask.deinit(app.gpa);
     if (app.stream) |*stream| stream.close();
     if (app.graph) |*g| g.deinit();
     if (app.placement) |*p| p.deinit(app.gpa);
@@ -571,6 +582,12 @@ fn canvas(app: *const App, ui: *Ui) Ui.Of(.column) {
         c.containers, c.running, c.images, c.volumes, c.networks,
     }));
 
+    const search = ui.searchField("Search", .filter_query);
+    // Said out loud, not only shown by fading: fading is invisible to
+    // a screen reader, and a reader who cannot see the map would have
+    // no way of knowing anything was hidden.
+    const filtered = ui.label(app.filterText(ui)).set(.role, .caption);
+
     // Two mounts again: a table and a canvas are different widgets.
     if (app.show_table) {
         return area.mount(.{
@@ -578,6 +595,8 @@ fn canvas(app: *const App, ui: *Ui) Ui.Of(.column) {
             engine,
             counts,
             ui.label(app.tableNote()).set(.role, .caption),
+            search,
+            filtered,
             ui.table(
                 table_part.columns,
                 app.table_rows.items.items.len,
@@ -592,6 +611,8 @@ fn canvas(app: *const App, ui: *Ui) Ui.Of(.column) {
         title,
         engine,
         counts,
+        search,
+        filtered,
         // The map itself. `custom` hands a rect and the frame over, which
         // is how anything that is not a widget gets drawn, and it is
         // where the canvas takes its own input.
@@ -704,6 +725,7 @@ pub fn build(app: *App, f: *zui.Ui.Frame) !void {
     app.followEngine(f);
     app.saveSettings(f);
     app.chooseView();
+    app.refreshFilter();
     app.refreshRows();
     app.syncSelection();
     // The table has to exist before the screen is built, because the
@@ -963,8 +985,8 @@ fn tableNote(app: *const App) []const u8 {
 /// Keeps the table's rows in step with the snapshot and the sort.
 fn refreshRows(app: *App) void {
     const g = app.snapshot() orelse return;
-    if (table_part.current(&app.table_rows, g, app.table_sort)) return;
-    const next = table_part.build(app.gpa, g, app.table_sort) catch return;
+    if (table_part.current(&app.table_rows, g, app.table_sort, &app.filter_mask)) return;
+    const next = table_part.build(app.gpa, g, app.table_sort, &app.filter_mask) catch return;
     app.table_rows.deinit(app.gpa);
     app.table_rows = next;
     if (app.table_selection.at >= next.items.items.len) {
@@ -1012,4 +1034,21 @@ fn chooseView(app: *App) void {
         app.show_table = true;
         app.table_by_default = true;
     }
+}
+
+/// Works out what the filter matches, when it has changed.
+fn refreshFilter(app: *App) void {
+    const g = app.snapshot() orelse return;
+    const q = filter_part.parse(app.filter_query.items);
+    if (app.filter_mask.current(g, &q)) return;
+    const next = filter_part.apply(app.gpa, g, &q) catch return;
+    app.filter_mask.deinit(app.gpa);
+    app.filter_mask = next;
+}
+
+/// What the filter is doing, in words.
+pub fn filterText(app: *const App, ui: *Ui) []const u8 {
+    const q = filter_part.parse(app.filter_query.items);
+    var buf: [filter_part.max_query + 96]u8 = undefined;
+    return ui.fmt("{s}", .{filter_part.describe(&buf, &app.filter_mask, &q)});
 }

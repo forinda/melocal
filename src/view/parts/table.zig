@@ -21,6 +21,7 @@ const App = @import("../App.zig");
 const Graph = @import("../../graph/Graph.zig");
 const model = @import("../../graph/model.zig");
 const status_look = @import("status.zig");
+const filter_part = @import("filter.zig");
 
 const Ui = zui.builder.Ui(App);
 
@@ -84,6 +85,10 @@ pub const Row = struct {
 pub const Rows = struct {
     seq: u64 = 0,
     sort: ?zui.widgets.Sort = null,
+    /// The filter these rows were built for, so a changed filter
+    /// rebuilds them and an unchanged one does not.
+    filter: [filter_part.max_query]u8 = undefined,
+    filter_len: usize = 0,
     items: std.ArrayList(Row) = .empty,
 
     pub fn deinit(r: *Rows, gpa: std.mem.Allocator) void {
@@ -92,21 +97,33 @@ pub const Rows = struct {
     }
 };
 
-/// Whether `rows` is still the right answer for this graph and sort.
-pub fn current(rows: *const Rows, g: *const Graph, sort: ?zui.widgets.Sort) bool {
+/// Whether `rows` is still the right answer for this graph, sort and
+/// filter.
+pub fn current(rows: *const Rows, g: *const Graph, sort: ?zui.widgets.Sort, mask: *const filter_part.Mask) bool {
     if (rows.seq != g.seq) return false;
+    if (!std.mem.eql(u8, rows.filter[0..rows.filter_len], mask.query[0..mask.query_len])) return false;
     const a = rows.sort orelse return sort == null;
     const b = sort orelse return false;
     return a.column == b.column and a.descending == b.descending;
 }
 
 /// Builds the rows for a graph, in the order `sort` asks for.
-pub fn build(gpa: std.mem.Allocator, g: *const Graph, sort: ?zui.widgets.Sort) !Rows {
+/// The rows a graph gives, in the order `sort` asks for, narrowed to
+/// what `mask` matches.
+///
+/// The table hides what does not match where the map fades it. The
+/// same nodes match in both: a reader going through rows one at a time
+/// would get nothing from rows that are there to be skipped, and the
+/// map fades only because moving boxes would lose somebody's place.
+pub fn build(gpa: std.mem.Allocator, g: *const Graph, sort: ?zui.widgets.Sort, mask: *const filter_part.Mask) !Rows {
     var rows: Rows = .{ .seq = g.seq, .sort = sort };
+    rows.filter_len = mask.query_len;
+    @memcpy(rows.filter[0..rows.filter_len], mask.query[0..rows.filter_len]);
     errdefer rows.deinit(gpa);
 
     for (g.nodes.items, 0..) |node, i| {
         if (node.id.len == 0) continue;
+        if (!mask.holds(i)) continue;
         try rows.items.append(gpa, .{ .node = @intCast(i), .links = 0 });
     }
 

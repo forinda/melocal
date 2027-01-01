@@ -10,6 +10,11 @@ const melocal = @import("melocal");
 const subject = melocal.view.table;
 const status_look = melocal.view.status;
 const Graph = melocal.graph.Graph;
+const filter_part = melocal.view.filter;
+
+/// A mask that matches everything, for the tests that are not about
+/// filtering.
+var no_filter: filter_part.Mask = .{};
 const model = melocal.graph.model;
 
 fn add(g: *Graph, id: []const u8, kind: []const u8, name: []const u8, group: []const u8, status: model.Status, reason: []const u8) !void {
@@ -49,7 +54,7 @@ test "every node on the machine has a row, once" {
     defer g.deinit();
     try aMachine(&g);
 
-    var rows = try subject.build(gpa, &g, null);
+    var rows = try subject.build(gpa, &g, null, &no_filter);
     defer rows.deinit(gpa);
 
     try testing.expectEqual(g.liveNodes(), rows.items.items.len);
@@ -78,7 +83,7 @@ test "a removed node leaves no row behind" {
     // fail. This is the test that says it does not.
     g.remove("c2");
 
-    var rows = try subject.build(gpa, &g, null);
+    var rows = try subject.build(gpa, &g, null, &no_filter);
     defer rows.deinit(gpa);
     try testing.expectEqual(was - 1, rows.items.items.len);
     for (rows.items.items) |row| {
@@ -92,7 +97,7 @@ test "sorting by name sorts by name, both ways" {
     defer g.deinit();
     try aMachine(&g);
 
-    var up = try subject.build(gpa, &g, .{ .column = 1, .descending = false });
+    var up = try subject.build(gpa, &g, .{ .column = 1, .descending = false }, &no_filter);
     defer up.deinit(gpa);
     const a = try namesInOrder(gpa, &up, &g);
     defer gpa.free(a);
@@ -100,7 +105,7 @@ test "sorting by name sorts by name, both ways" {
         try testing.expect(std.mem.order(u8, a[i], name) != .gt);
     }
 
-    var down = try subject.build(gpa, &g, .{ .column = 1, .descending = true });
+    var down = try subject.build(gpa, &g, .{ .column = 1, .descending = true }, &no_filter);
     defer down.deinit(gpa);
     const b = try namesInOrder(gpa, &down, &g);
     defer gpa.free(b);
@@ -115,7 +120,7 @@ test "sorting by status sorts by how bad it is, not by the alphabet" {
     defer g.deinit();
     try aMachine(&g);
 
-    var rows = try subject.build(gpa, &g, .{ .column = 3, .descending = true });
+    var rows = try subject.build(gpa, &g, .{ .column = 3, .descending = true }, &no_filter);
     defer rows.deinit(gpa);
 
     // Sorting by status is a way of asking what is wrong. Alphabetical
@@ -142,9 +147,9 @@ test "the order does not wobble between two builds of the same thing" {
         .{ .column = 5, .descending = true },
     };
     for (sorts) |sort| {
-        var first = try subject.build(gpa, &g, sort);
+        var first = try subject.build(gpa, &g, sort, &no_filter);
         defer first.deinit(gpa);
-        var again = try subject.build(gpa, &g, sort);
+        var again = try subject.build(gpa, &g, sort, &no_filter);
         defer again.deinit(gpa);
         try testing.expectEqual(first.items.items.len, again.items.items.len);
         for (first.items.items, again.items.items) |x, y| {
@@ -162,7 +167,7 @@ test "the link count is what the graph says, counting both ends" {
     try g.link(.{ .from = "c1", .to = "n1", .kind = .joins, .confidence = .declared, .evidence = "network" });
     try g.link(.{ .from = "c2", .to = "v1", .kind = .mounts, .confidence = .declared, .evidence = "mount" });
 
-    var rows = try subject.build(gpa, &g, null);
+    var rows = try subject.build(gpa, &g, null, &no_filter);
     defer rows.deinit(gpa);
 
     var by_name: std.StringHashMapUnmanaged(u32) = .empty;
@@ -182,17 +187,17 @@ test "rows are rebuilt when the snapshot or the sort changes, and not otherwise"
     g.seq = 7;
     try aMachine(&g);
 
-    var rows = try subject.build(gpa, &g, null);
+    var rows = try subject.build(gpa, &g, null, &no_filter);
     defer rows.deinit(gpa);
 
     // Sorting a few hundred rows every frame while nothing has changed
     // is the kind of waste that only shows up on somebody else's
     // slower machine.
-    try testing.expect(subject.current(&rows, &g, null));
-    try testing.expect(!subject.current(&rows, &g, .{ .column = 1 }));
+    try testing.expect(subject.current(&rows, &g, null, &no_filter));
+    try testing.expect(!subject.current(&rows, &g, .{ .column = 1 }, &no_filter));
 
     g.seq = 8;
-    try testing.expect(!subject.current(&rows, &g, null));
+    try testing.expect(!subject.current(&rows, &g, null, &no_filter));
 }
 
 test "an empty machine has an empty table rather than no table" {
@@ -200,7 +205,7 @@ test "an empty machine has an empty table rather than no table" {
     var g: Graph = .init(gpa);
     defer g.deinit();
 
-    var rows = try subject.build(gpa, &g, .{ .column = 3 });
+    var rows = try subject.build(gpa, &g, .{ .column = 3 }, &no_filter);
     defer rows.deinit(gpa);
     try testing.expectEqual(@as(usize, 0), rows.items.items.len);
 }

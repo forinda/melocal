@@ -30,6 +30,7 @@ const Graph = @import("../../graph/Graph.zig");
 const links = @import("links.zig");
 const layout = @import("layout.zig");
 const status_look = @import("status.zig");
+const filter_part = @import("filter.zig");
 const model = @import("../../graph/model.zig");
 
 const Ui = zui.builder.Ui(App);
@@ -570,6 +571,29 @@ fn reveal(v: *View, box: Box, rect: Rect, scale: f32) void {
     if (r.y + r.h > rect.y + rect.h - margin) v.pan[1] -= (r.y + r.h - (rect.y + rect.h - margin)) / scale;
 }
 
+/// How much of its colour a node keeps when it does not match the
+/// filter. Low enough to recede, high enough that the shape of the map
+/// is still readable: the reason a non-match fades rather than
+/// vanishing is so somebody does not lose their place.
+pub const faded = 0.22;
+
+/// `color` mixed towards the background by `amount`.
+fn dim(f: *zui.Ui.Frame, color: zui.Color, amount: f32) zui.Color {
+    const bg = f.theme.colors.background;
+    const mix = struct {
+        fn at(a: u8, b: u8, t: f32) u8 {
+            const x = @as(f32, @floatFromInt(a)) * t + @as(f32, @floatFromInt(b)) * (1 - t);
+            return @intFromFloat(std.math.clamp(@round(x), 0, 255));
+        }
+    }.at;
+    return .{
+        .r = mix(color.r, bg.r, amount),
+        .g = mix(color.g, bg.g, amount),
+        .b = mix(color.b, bg.b, amount),
+        .a = color.a,
+    };
+}
+
 fn paint(
     app: *App,
     f: *zui.Ui.Frame,
@@ -643,15 +667,21 @@ fn paint(
         const line = lineLook(g, edge, f);
         const hot = v.hovered_link == n;
         const width = if (hot) line.width * 2 else line.width;
+        // A link fades with the things it joins: a bright line between
+        // two faded boxes reads as a link to somewhere that matters,
+        // which is the opposite of what it means here.
+        const joins_a_match = app.filter_mask.holds(p.boxes.items[a].node) or
+            app.filter_mask.holds(p.boxes.items[b].node);
+        const line_color = if (joins_a_match) line.color else dim(f, line.color, faded);
 
         // Solid when the engine says so, dashed when melocal worked it
         // out. The difference has to be visible without reading the
         // colour, because a guess being mistaken for a fact is the
         // worst thing this map can do.
         if (line.dashed) {
-            try dashedLine(f, from, to, width, line.color, f.scale);
+            try dashedLine(f, from, to, width, line_color, f.scale);
         } else {
-            try f.draw(.{ .line = .{ .from = from, .to = to, .width = width, .color = line.color } });
+            try f.draw(.{ .line = .{ .from = from, .to = to, .width = width, .color = line_color } });
         }
     }
 
@@ -667,12 +697,18 @@ fn paint(
         // state of whichever member happened to be first: a project
         // with one failed container in it is not a healthy project.
         const look = status_look.look(if (box.stands_for > 1) worstIn(g, p, n) else node.status);
-        const look_color = look.color(f.theme);
+        // A node that does not match the filter fades: it keeps its
+        // place, its size and its shape, and loses its colour. The
+        // layout does not hear about the filter at all, which is what
+        // keeps the map still while somebody types.
+        const lit = app.filter_mask.holds(box.node);
+        const tone: f32 = if (lit) 1 else faded;
+        const look_color = if (lit) look.color(f.theme) else dim(f, look.color(f.theme), tone);
         const radius = @max(2, 4 * f.scale);
 
         try f.draw(.{ .rect = .{
             .bounds = r,
-            .color = f.theme.colors.surface,
+            .color = if (lit) f.theme.colors.surface else dim(f, f.theme.colors.surface, tone),
             .radius = .all(radius),
         } });
 
@@ -724,7 +760,9 @@ fn paint(
                 .y = r.y + 4 * f.scale,
                 .w = text_w,
                 .h = @min(r.h, name_floor * f.scale),
-            }, if (box.group) |name| name else node.name, .{ .color = f.theme.colors.text });
+            }, if (box.group) |name| name else node.name, .{
+                .color = if (lit) f.theme.colors.text else dim(f, f.theme.colors.text, tone),
+            });
         }
         if (r.h > caption_floor * f.scale and text_w > 0) {
             // What it is when nothing is wrong, and what is wrong when
@@ -743,7 +781,12 @@ fn paint(
                 .h = r.h / 2,
             }, under, .{
                 .role = .caption,
-                .color = if (node.status.isBad()) look_color else f.theme.colors.text_muted,
+                .color = if (node.status.isBad())
+                    look_color
+                else if (lit)
+                    f.theme.colors.text_muted
+                else
+                    dim(f, f.theme.colors.text_muted, tone),
             });
         }
 
@@ -803,6 +846,10 @@ fn paint(
     var said: usize = 0;
     for (p.boxes.items, 0..) |box, n| {
         if (said >= described_at_most) break;
+        // Fading is nothing to a reader, so a filtered-out node is not
+        // in the list at all. The filter is stated in words above the
+        // map, which is how a reader knows anything is missing.
+        if (!app.filter_mask.holds(box.node)) continue;
         const r = toScreen(v, rect, f.scale, box);
         if (r.x + r.w < rect.x or r.y + r.h < rect.y or r.x > rect.x + rect.w or r.y > rect.y + rect.h) continue;
         said += 1;
