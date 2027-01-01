@@ -13,8 +13,10 @@ const events = @import("../docker/events.zig");
 const commands = @import("commands.zig");
 const settings = @import("../store/settings.zig");
 const activity = @import("../store/activity.zig");
+const dismissed = @import("../store/dismissed.zig");
 const Graph = @import("../graph/Graph.zig");
 const graph_docker = @import("../graph/docker.zig");
+const infer = @import("../graph/infer.zig");
 
 const App = @This();
 
@@ -80,6 +82,13 @@ panel_open: bool = true,
 /// melocal that cannot write its config is still a working melocal, so
 /// this is never fatal.
 store: ?settings.Store = null,
+/// The frame clock as of this frame, for the code that runs outside one.
+last_frame_ms: i64 = 0,
+/// The inferred links somebody has said are wrong. Null when the data
+/// directory could not be opened, in which case nothing is remembered and
+/// guesses come back — which is worth saying in the window rather than
+/// pretending the dismissal worked.
+dismissals: ?dismissed.Store = null,
 /// What was last handed to the store, so a save is asked for only when
 /// something actually moved.
 saved: settings.Settings = .{},
@@ -124,7 +133,12 @@ selected_link: usize = 0,
 last_event: [96]u8 = undefined,
 last_event_len: usize = 0,
 
-pub const Msg = enum { retry_now };
+pub const Msg = enum {
+    retry_now,
+    /// The selected link is a guess, and it is wrong. Remembered, so it
+    /// stays gone after a restart.
+    dismiss_link,
+};
 
 /// Which engine or cluster the window is acting on, and the colour that
 /// says so (#11).
@@ -163,6 +177,13 @@ pub fn init(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Envi
         },
     };
     app.loadSettings(environ);
+    app.dismissals = dismissed.open(gpa, io, environ) catch |err| store: {
+        // Not fatal: a window that cannot remember a dismissal is still a
+        // window, and `dismissalNote` says so rather than letting a click
+        // look as though it worked.
+        std.log.warn("dismissed guesses are not being saved: {t}", .{err});
+        break :store null;
+    };
     app.connect();
     return app;
 }
@@ -211,12 +232,16 @@ pub fn attachStore(app: *App, ui: *zui.Ui) void {
     if (app.store) |*store| {
         store.attach(ui) catch |err| std.log.warn("settings will be saved on exit only: {t}", .{err});
     }
+    if (app.dismissals) |*store| {
+        store.attach(ui) catch |err| std.log.warn("dismissed guesses will be saved on exit only: {t}", .{err});
+    }
 }
 
 pub fn deinit(app: *App) void {
     // Writes anything still owed, so settings changed in the last second
     // before quitting are not lost.
     if (app.store) |*store| store.deinit();
+    if (app.dismissals) |*store| store.deinit();
     if (app.log) |*log| log.close();
     app.palette_query.deinit(app.gpa);
     if (app.stream) |*stream| stream.close();
@@ -227,6 +252,55 @@ pub fn deinit(app: *App) void {
 
 pub fn lastEvent(app: *const App) []const u8 {
     return app.last_event[0..app.last_event_len];
+}
+
+/// Remembers that the selected guess is wrong, and drops it from the map
+/// at once rather than at the next relist.
+///
+/// The key is built from the two ends' layout keys, so the dismissal
+/// survives the container being replaced.
+fn dismissSelected(app: *App) void {
+    const g = app.snapshot() orelse return;
+    if (app.selected_link >= g.edges.items.len) return;
+    const edge = g.edges.items[app.selected_link];
+    // Only a guess can be dismissed. A declared link is what the engine
+    // says, and hiding one would be hiding the truth.
+    if (edge.confidence != .inferred) return;
+
+    const from = g.byId(edge.from) orelse return;
+    const to = g.byId(edge.to) orelse return;
+
+    var buf: [dismissed.max_key]u8 = undefined;
+    const key = infer.writeDismissalKey(&buf, from.layout_key, to.layout_key, infer.variableOf(edge.evidence)) catch return;
+
+    if (app.dismissals) |*store| {
+        dismissed.add(store, key, app.last_frame_ms) catch return;
+    }
+
+    // Gone from this snapshot too, so the click has an effect now and not
+    // after the next event.
+    if (app.graph) |*graph| graph.unlink(app.selected_link);
+    if (app.selected_link > 0) app.selected_link -= 1;
+}
+
+/// Adds the guessed links (#19), which need one inspect per container:
+/// the listing carries no environment and no network aliases.
+///
+/// **Only running containers are inspected.** A stopped container's name
+/// does not resolve in Docker's DNS, so a guess that one is being called
+/// could not be true, and on this machine it is two requests instead of
+/// forty-six. A failed inspect is skipped rather than fatal: a container
+/// may have been removed between the listing and this.
+fn inferOver(app: *App, g: *Graph, arena: std.mem.Allocator, containers: []const model.Container) void {
+    var inspects: std.ArrayList(model.Inspect) = .empty;
+    for (containers) |container| {
+        if (!container.isRunning()) continue;
+        const it = model.inspect(&app.docker, arena, container.Id) catch continue;
+        inspects.append(arena, it) catch return;
+    }
+
+    const asking: infer.Dismissed = if (app.dismissals) |*store| dismissed.asking(store) else .none;
+    infer.link(g, arena, inspects.items, asking) catch {};
 }
 
 /// Counts everything the engine lists. Called on connect and after any
@@ -269,6 +343,8 @@ pub fn relist(app: *App) void {
         next.deinit();
         return;
     };
+
+    app.inferOver(&next, arena, cs.items);
 
     if (app.graph) |*old| old.deinit();
     app.graph = next;
@@ -353,6 +429,7 @@ fn reason(err: anyerror) []const u8 {
 
 pub fn update(app: *App, msg: Msg) void {
     switch (msg) {
+        .dismiss_link => app.dismissSelected(),
         .retry_now => {
             // Somebody who has just started their engine should not wait
             // out a backoff that grew while it was down.
@@ -478,11 +555,18 @@ fn linkRow(app: *const App, ui: *Ui, index: usize) Ui.Node {
 
     const from = g.byId(edge.from);
     const to = g.byId(edge.to);
-    return ui.label(ui.fmt("{s} {t} {s}", .{
+    const text = ui.fmt("{s}{s} {t} {s}", .{
+        // A guess is marked in the list too, not only once it is picked.
+        if (edge.confidence == .inferred) "? " else "",
         if (from) |node| node.name else edge.from,
         edge.kind,
         if (to) |node| node.name else edge.to,
-    })).node();
+    });
+
+    if (edge.confidence == .inferred) {
+        return ui.label(text).set(.color, guess_color).node();
+    }
+    return ui.label(text).node();
 }
 
 /// What the selected link says about itself: the engine's own words for
@@ -492,17 +576,43 @@ fn evidence(app: *const App, ui: *Ui, g: *const Graph) Ui.Of(.column) {
     if (app.selected_link >= g.edges.items.len) return area.mount(.{});
     const edge = g.edges.items[app.selected_link];
 
+    // Two mounts, because a guess gets a way to say it is wrong and a
+    // declared link does not, and zui has no conditional child.
+    if (edge.confidence == .inferred) {
+        return area.mount(.{
+            ui.label("Why this link").set(.weight, .bold),
+            ui.label(edge.evidence),
+            ui.label("melocal worked this out, and could be wrong.").set(.color, guess_color),
+            // A guess that cannot be got rid of is worse than no guess.
+            ui.button("This is wrong").on(.click, .dismiss_link),
+            ui.label(app.dismissalNote()).set(.color, guess_color),
+        });
+    }
+
     return area.mount(.{
         ui.label("Why this link").set(.weight, .bold),
         ui.label(edge.evidence),
-        // Said out loud, because a guess must never read as a fact. Every
-        // link from [E2] is declared; #19 adds inferred ones.
+        // Said out loud, because a guess must never read as a fact.
         ui.label(switch (edge.confidence) {
             .declared => "The engine states this outright.",
-            .inferred => "melocal worked this out, and could be wrong.",
             .observed => "Seen happening.",
+            .inferred => unreachable,
         }),
     });
+}
+
+/// Amber: a guess is marked as one wherever it appears, which is what
+/// dashed lines will do on the map.
+const guess_color: zui.Color = .hex(0xb45309);
+
+/// Whether a dismissal will actually be remembered.
+///
+/// A window that cannot write its data directory still works, but a click
+/// that silently does not last is worse than one that says so.
+fn dismissalNote(app: *const App) []const u8 {
+    const store = app.dismissals orelse return "This will come back next time: the file cannot be written.";
+    if (store.read_only) return "This will come back next time: the file was written by a newer melocal.";
+    return "Dismissing it keeps it hidden after a restart.";
 }
 
 /// The context and what the engine is doing, on every screen.
@@ -539,6 +649,9 @@ fn followText(app: *const App) []const u8 {
 
 pub fn build(app: *App, f: *zui.Ui.Frame) !void {
     f.title = "melocal";
+    // Kept so `update`, which has no frame, can time a save on the same
+    // clock as everything else.
+    app.last_frame_ms = f.time_ms;
 
     app.reconnect(f);
     app.followEngine(f);

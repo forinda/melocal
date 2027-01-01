@@ -27,6 +27,7 @@ test {
     _ = @import("graph/model.zig");
 
     _ = @import("store/activity.zig");
+    _ = @import("store/dismissed.zig");
     _ = @import("store/metrics.zig");
     _ = @import("store/settings.zig");
 

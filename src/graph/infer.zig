@@ -191,7 +191,33 @@ pub const Dismissed = struct {
 /// container is replaced. An id would forget on the next deploy, which is
 /// the same as not remembering at all.
 pub fn dismissalKey(arena: std.mem.Allocator, from_layout_key: []const u8, to_layout_key: []const u8, variable: []const u8) ![]const u8 {
-    return std.fmt.allocPrint(arena, "{s}|{s}|{s}", .{ from_layout_key, to_layout_key, variable });
+    return std.fmt.allocPrint(arena, key_format, .{ from_layout_key, to_layout_key, variable });
+}
+
+/// The same key, into a caller's buffer, for the window — which has one
+/// to hand and no arena.
+///
+/// Both go through `key_format`: two copies of it would drift, and a
+/// dismissal whose key no longer matches is a dismissal that silently
+/// stopped working.
+pub fn writeDismissalKey(buf: []u8, from_layout_key: []const u8, to_layout_key: []const u8, variable: []const u8) ![]const u8 {
+    var writer = std.Io.Writer.fixed(buf);
+    try writer.print(key_format, .{ from_layout_key, to_layout_key, variable });
+    return writer.buffered();
+}
+
+const key_format = "{s}|{s}|{s}";
+
+/// The variable named in an inferred link's evidence, which `link` writes
+/// as `env NAME names host`.
+///
+/// Here rather than in the window, beside the code that writes it.
+pub fn variableOf(evidence: []const u8) []const u8 {
+    const prefix = "env ";
+    if (!std.mem.startsWith(u8, evidence, prefix)) return evidence;
+    const rest = evidence[prefix.len..];
+    const at = std.mem.indexOf(u8, rest, " names ") orelse return rest;
+    return rest[0..at];
 }
 
 /// Adds a dashed link for every environment variable naming a container
@@ -211,16 +237,15 @@ pub fn link(
     var answers: std.StringHashMapUnmanaged(std.ArrayListUnmanaged(usize)) = .empty;
 
     for (inspects, 0..) |it, i| {
-        for (names(it)) |name| {
-            if (name.len == 0) continue;
+        var named = namesOf(it);
+        while (named.next()) |name| {
             const entry = try answers.getOrPut(arena, name);
             if (!entry.found_existing) entry.value_ptr.* = .empty;
-            try entry.value_ptr.append(arena, i);
-        }
-        if (it.Config.Hostname.len > 0) {
-            const entry = try answers.getOrPut(arena, it.Config.Hostname);
-            if (!entry.found_existing) entry.value_ptr.* = .empty;
-            try entry.value_ptr.append(arena, i);
+            // One container may answer to a name twice, as its own name
+            // and again as a DNS name; it is still one candidate.
+            for (entry.value_ptr.items) |held| {
+                if (held == i) break;
+            } else try entry.value_ptr.append(arena, i);
         }
     }
 
@@ -266,48 +291,73 @@ pub fn link(
     }
 }
 
-/// Every name Docker would answer for: its own name and, per network, its
-/// DNS names and aliases.
-fn names(it: dockermodel.Inspect) [][]const u8 {
-    // A fixed window, because this is read for every container on the
-    // machine and the answer is small. A container with more aliases than
-    // this keeps the first of them.
-    var out: [max_names][]const u8 = undefined;
-    var n: usize = 0;
+/// Walks every name Docker would answer for: the container's own name,
+/// its hostname, and per network its DNS names and aliases.
+///
+/// An iterator rather than a slice, because the names belong to the
+/// inspect reply and there is nowhere sensible to put a copy of them.
+pub const Names = struct {
+    it: dockermodel.Inspect,
+    stage: enum { own, hostname, networks, done } = .own,
+    nets: ?std.array_hash_map.String(dockermodel.Endpoint).Iterator = null,
+    list: []const []const u8 = &.{},
+    at: usize = 0,
+    /// Within one network: DNS names first, then aliases.
+    aliases_next: bool = false,
+    current: ?dockermodel.Endpoint = null,
 
-    const own = it.name();
-    if (own.len > 0) {
-        out[n] = own;
-        n += 1;
-    }
-
-    if (it.NetworkSettings) |settings| if (settings.Networks) |networks| {
-        var nets = networks.map.iterator();
-        while (nets.next()) |entry| {
-            for ([_]?[]const []const u8{ entry.value_ptr.DNSNames, entry.value_ptr.Aliases }) |maybe| {
-                const list = maybe orelse continue;
-                for (list) |alias| {
-                    if (n == out.len) break;
-                    out[n] = alias;
-                    n += 1;
+    pub fn next(n: *Names) ?[]const u8 {
+        while (true) switch (n.stage) {
+            .own => {
+                n.stage = .hostname;
+                const own = n.it.name();
+                if (own.len > 0) return own;
+            },
+            .hostname => {
+                n.stage = .networks;
+                if (n.it.Config.Hostname.len > 0) return n.it.Config.Hostname;
+            },
+            .networks => {
+                if (n.at < n.list.len) {
+                    defer n.at += 1;
+                    if (n.list[n.at].len > 0) return n.list[n.at];
+                    continue;
                 }
-            }
-        }
-    };
+                // The aliases of the network just finished.
+                if (n.current) |endpoint| if (!n.aliases_next) {
+                    n.aliases_next = true;
+                    n.list = endpoint.Aliases orelse &.{};
+                    n.at = 0;
+                    continue;
+                };
+                // On to the next network.
+                if (n.nets == null) {
+                    const settings = n.it.NetworkSettings orelse {
+                        n.stage = .done;
+                        continue;
+                    };
+                    const networks = settings.Networks orelse {
+                        n.stage = .done;
+                        continue;
+                    };
+                    n.nets = networks.map.iterator();
+                }
+                const entry = n.nets.?.next() orelse {
+                    n.stage = .done;
+                    continue;
+                };
+                n.current = entry.value_ptr.*;
+                n.aliases_next = false;
+                n.list = entry.value_ptr.DNSNames orelse &.{};
+                n.at = 0;
+            },
+            .done => return null,
+        };
+    }
+};
 
-    const kept = out[0..n];
-    // The array is on this function's stack, so it is copied out. The
-    // caller's slice points at a static-lifetime copy made per call.
-    return heap(kept);
-}
-
-const max_names = 32;
-
-threadlocal var names_buf: [max_names][]const u8 = undefined;
-
-fn heap(kept: [][]const u8) [][]const u8 {
-    @memcpy(names_buf[0..kept.len], kept);
-    return names_buf[0..kept.len];
+pub fn namesOf(it: dockermodel.Inspect) Names {
+    return .{ .it = it };
 }
 
 /// Whether two containers are on a network together, which is the only

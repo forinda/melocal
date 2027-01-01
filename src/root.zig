@@ -27,6 +27,7 @@ pub const graph = struct {
 
 pub const store = struct {
     pub const activity = @import("store/activity.zig");
+    pub const dismissed = @import("store/dismissed.zig");
     pub const metrics = @import("store/metrics.zig");
     pub const settings = @import("store/settings.zig");
 };

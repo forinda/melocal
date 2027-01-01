@@ -184,6 +184,16 @@ pub fn setStatus(g: *Graph, id: []const u8, status: model.Status, reason: ?[]con
     node.reason = if (reason) |text| try g.arena().dupe(u8, text) else null;
 }
 
+/// Removes one link by its place in `edges`.
+///
+/// For a guess somebody has dismissed: the map should lose the line on
+/// the click, not at the next relist. The nodes stay, because they are
+/// still there.
+pub fn unlink(g: *Graph, index: usize) void {
+    if (index >= g.edges.items.len) return;
+    _ = g.edges.orderedRemove(index);
+}
+
 /// Removes a node and every edge touching it.
 ///
 /// Leaving an edge behind would draw a line from or to nothing, which is
