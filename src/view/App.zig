@@ -9,11 +9,24 @@
 const std = @import("std");
 const zui = @import("zui");
 const Docker = @import("../docker/Client.zig");
+const model = @import("../docker/model.zig");
+const events = @import("../docker/events.zig");
 
 const App = @This();
 
 /// How long to wait before trying an engine that did not answer again.
 const retry_ms = 3_000;
+
+/// What the engine is running, counted from the last snapshot. The graph
+/// itself is #17; until then this is enough to prove the pipeline: a
+/// container started in another terminal changes these within a frame.
+pub const Counts = struct {
+    containers: usize = 0,
+    running: usize = 0,
+    images: usize = 0,
+    volumes: usize = 0,
+    networks: usize = 0,
+};
 
 /// What the engine said, flattened to one line so that nothing here
 /// borrows a request's arena.
@@ -41,6 +54,21 @@ engine: Engine = .{},
 /// Set while the engine is down, so the retry is armed only once.
 retry: ?zui.Sources.Timer = null,
 
+/// The live event stream, while there is one.
+stream: ?events.Stream = null,
+/// Whether the stream's socket is being watched, so it is armed once.
+watching: bool = false,
+/// Rises each time the stream has to be reopened, so a stopped engine is
+/// not hammered; reset once it answers.
+backoff: events.Backoff = .{},
+/// True from a dropped stream until the relist that follows it finishes.
+/// The map is not to be trusted while this is set, and says so.
+resyncing: bool = false,
+counts: Counts = .{},
+/// The last event, for the status line: proof the stream is live.
+last_event: [96]u8 = undefined,
+last_event_len: usize = 0,
+
 pub const Msg = enum { retry_now };
 
 /// The builder bound to this app.
@@ -61,8 +89,58 @@ pub fn init(gpa: std.mem.Allocator, io: std.Io, environ: *const std.process.Envi
 }
 
 pub fn deinit(app: *App) void {
+    if (app.stream) |*stream| stream.close();
     if (app.engine.len != 0 or app.engine.up) app.docker.deinit();
     app.* = undefined;
+}
+
+pub fn lastEvent(app: *const App) []const u8 {
+    return app.last_event[0..app.last_event_len];
+}
+
+/// Counts everything the engine lists. Called on connect and after any
+/// event that changes the shape of the graph.
+///
+/// ponytail: relists in full for one changed container, which is fine at
+/// 46 containers and wrong at 5,000. #17 applies the event as a delta
+/// and keeps the snapshot; this is here to prove the pipeline end to end.
+fn relist(app: *App) void {
+    var arena_state: std.heap.ArenaAllocator = .init(app.gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const cs = model.containers(&app.docker, arena) catch return;
+    var running: usize = 0;
+    for (cs.items) |c| running += @intFromBool(c.isRunning());
+
+    const is = model.images(&app.docker, arena) catch return;
+    const vs = model.volumes(&app.docker, arena) catch return;
+    const ns = model.networks(&app.docker, arena) catch return;
+
+    app.counts = .{
+        .containers = cs.items.len,
+        .running = running,
+        .images = is.items.len,
+        .volumes = vs.items.Volumes.len,
+        .networks = ns.items.len,
+    };
+    app.resyncing = false;
+}
+
+/// Opens the event stream. Failure is not fatal: the map is still drawn
+/// from the snapshot, it just stops following changes.
+fn openStream(app: *App) void {
+    if (app.stream != null) return;
+    app.stream = events.Stream.open(app.gpa, app.io, app.docker.socket_path, app.docker.api) catch null;
+}
+
+/// Closes a stream that ended and marks the map as not to be trusted
+/// until the relist that follows.
+fn dropStream(app: *App) void {
+    if (app.stream) |*stream| stream.close();
+    app.stream = null;
+    app.watching = false;
+    app.resyncing = true;
 }
 
 /// Asks the engine who it is, and records the answer either way. Called
@@ -79,6 +157,9 @@ pub fn connect(app: *App) void {
     app.engine.say(true, "Docker {s} · API {f} · {s}/{s}", .{
         info.Version, app.docker.api, info.Os, info.Arch,
     });
+    app.backoff.reset();
+    app.relist();
+    app.openStream();
 }
 
 /// What to tell the user, rather than the error's name. Each of these is
@@ -109,10 +190,23 @@ fn screen(app: *const App, ui: *Ui) void {
     // sits beside the automatic retry, because someone who has just
     // started their engine should not have to wait out the timer.
     if (app.engine.up) {
+        const c = app.counts;
         _ = root.mount(.{
             title,
             status,
-            ui.label("Docker and Kubernetes as one live map. Nothing is drawn yet."),
+            ui.label(ui.fmt("{d} containers, {d} running · {d} images · {d} volumes · {d} networks", .{
+                c.containers, c.running, c.images, c.volumes, c.networks,
+            })),
+            // Says plainly when the map is not to be trusted, rather than
+            // showing stale counts as though they were current.
+            ui.label(if (app.resyncing)
+                "Reconnecting to the engine and listing again..."
+            else if (app.stream == null)
+                "Not following changes: the event stream is closed."
+            else if (app.last_event_len > 0)
+                ui.fmt("Live · {s}", .{app.lastEvent()})
+            else
+                "Live · waiting for something to happen."),
         });
     } else {
         _ = root.mount(.{
@@ -142,8 +236,87 @@ pub fn build(app: *App, f: *zui.Ui.Frame) !void {
         if (fired == t) app.connect();
     };
 
+    app.followEngine(f);
+
     try zui.builder.render(f, app, screen);
 }
+
+/// Watches the event stream's socket and reads it when the frame says it
+/// is readable, reconnecting when it drops.
+///
+/// Reading only on a readable socket is what keeps this off a thread: a
+/// drain is called when there is at least one byte to read, so nothing
+/// in a frame ever waits on the engine.
+fn followEngine(app: *App, f: *zui.Ui.Frame) void {
+    const sources = f.sources orelse return;
+
+    if (app.stream) |*stream| {
+        if (!app.watching) {
+            sources.watchFd(stream.handle(), .{ .readable = true }) catch {
+                // Without a watch nothing would ever read it, and a
+                // stream nobody reads is worse than none: it would look
+                // live while going stale.
+                app.dropStream();
+                return;
+            };
+            app.watching = true;
+        }
+
+        // hangup, failed and closed arrive whether asked for or not and
+        // end the watch. On a hangup there may still be bytes worth
+        // reading, so it drains once more before dropping the stream.
+        var readable = false;
+        var finished = false;
+        for (f.fds) |fd| if (fd.fd == stream.handle()) {
+            if (fd.ready.readable) readable = true;
+            if (fd.ready.hangup) {
+                readable = true;
+                finished = true;
+            }
+            if (fd.ready.failed or fd.ready.closed) finished = true;
+        };
+        if (!readable and !finished) return;
+
+        var arena_state: std.heap.ArenaAllocator = .init(app.gpa);
+        defer arena_state.deinit();
+
+        var seen: Seen = .{ .app = app };
+        if (readable) {
+            _ = stream.drain(arena_state.allocator(), &seen, Seen.take) catch {
+                finished = true;
+            };
+            if (stream.ended) finished = true;
+        }
+
+        // The engine said something changed, so the snapshot is stale.
+        // Relisted before dropping, so what was read is not thrown away.
+        if (seen.changed) app.relist();
+        if (finished) app.dropStream();
+        return;
+    }
+
+    // No stream: reopen it, backing off so a stopped engine is not
+    // hammered, and relist once it is back because events were missed.
+    if (app.retry == null and app.engine.up) {
+        app.retry = sources.addTimer(app.backoff.next(), false) catch null;
+    }
+}
+
+/// Collects what a drain found, so the frame can relist once rather than
+/// once per event.
+const Seen = struct {
+    app: *App,
+    changed: bool = false,
+
+    fn take(seen: *Seen, e: events.Event) void {
+        if (!e.changesGraph()) return;
+        seen.changed = true;
+        const written = std.fmt.bufPrint(&seen.app.last_event, "{s} {s} {s}", .{
+            e.Type, e.Action, e.Actor.name() orelse e.Actor.ID[0..@min(12, e.Actor.ID.len)],
+        }) catch seen.app.last_event[0..];
+        seen.app.last_event_len = written.len;
+    }
+};
 
 const testing = std.testing;
 
@@ -254,4 +427,40 @@ test "against the engine on this machine, its version reaches the screen" {
 
     // Up, so nothing is asking to be retried.
     try testing.expectError(error.NoNode, zui.testing.Finder.of(&ui).one(.{ .role = .button, .label = "Try again" }));
+}
+
+test "against the engine on this machine, the app counts it and watches the stream" {
+    const gpa = testing.allocator;
+    std.Io.Dir.accessAbsolute(testing.io, Docker.default_socket, .{}) catch return error.SkipZigTest;
+
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+
+    var w: zui.headless.Window = try .open(gpa, 900, 600, 1);
+    defer w.close();
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+
+    var app = init(gpa, testing.io, &env);
+    defer app.deinit();
+    if (!app.engine.up) return error.SkipZigTest; // not in the docker group
+
+    // connect() relisted and opened the stream.
+    try testing.expect(app.counts.containers > 0);
+    try testing.expect(app.counts.images > 0);
+    try testing.expect(app.counts.running <= app.counts.containers);
+    try testing.expect(app.stream != null);
+    try testing.expect(!app.resyncing);
+
+    try ui.run(testing.io, &w, &app, build);
+
+    // Not asserted here: arming the watch needs `Frame.sources`, which a
+    // headless frame does not carry. The real window is where that path
+    // runs, and `zig build run` against a container starting is how it
+    // was checked.
+
+    // And the counts reached the screen.
+    _ = try zui.testing.Finder.of(&ui).one(.{ .label_contains = "containers," });
+    _ = try zui.testing.Finder.of(&ui).one(.{ .label_contains = "Live ·" });
 }

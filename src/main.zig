@@ -35,4 +35,5 @@ test {
     _ = @import("docker/Client.zig");
     _ = @import("docker/model.zig");
     _ = @import("docker/ports.zig");
+    _ = @import("docker/events.zig");
 }

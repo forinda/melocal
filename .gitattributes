@@ -1,0 +1,3 @@
+# HTTP chunk framing is CRLF: rewriting the line endings of a recorded
+# stream would change the chunk lengths and break the decoder's tests.
+*.chunked -text
