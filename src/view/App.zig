@@ -14,11 +14,17 @@ const events = @import("../docker/events.zig");
 
 const App = @This();
 
-/// How often the app looks at whether it needs to reconnect. One timer
-/// drives both the engine and the stream: two timers sharing one field,
-/// with one removing what the other armed, is how the reconnect deadlocked
-/// the first time.
-const tick_ms = 500;
+// Reconnecting is timed with `Frame.redrawIn` against `Frame.time_ms`,
+// not with a timer of its own. `redrawIn` takes the soonest delay any
+// part of the frame asks for and keeps no handle, so two parts of the app
+// wanting a frame cannot cancel each other: an earlier attempt at this
+// armed a timer for the stream and removed it for the engine on the same
+// frame, and the reconnect never ran.
+//
+// It is also the right clock for a laptop that was asleep. A deadline on
+// the frame clock is simply in the past when the machine wakes, so the
+// first frame after a resume reconnects, with no timer to have been
+// missed while it was off.
 
 /// What the engine is running, counted from the last snapshot. The graph
 /// itself is #17; until then this is enough to prove the pipeline: a
@@ -54,11 +60,9 @@ gpa: std.mem.Allocator,
 io: std.Io,
 docker: Docker,
 engine: Engine = .{},
-/// The one repeating timer, armed once.
-tick: ?zui.Sources.Timer = null,
-/// How much longer to wait before the next attempt, counted down by the
-/// tick. Zero means try now.
-wait_ms: u32 = 0,
+/// When the next reconnect may be tried, on the frame clock. Zero means
+/// as soon as a frame runs.
+retry_at_ms: i64 = 0,
 
 /// The live event stream, while there is one.
 stream: ?events.Stream = null,
@@ -147,9 +151,10 @@ fn dropStream(app: *App) void {
     app.stream = null;
     app.watching = false;
     app.resyncing = true;
-    // Try again promptly: the usual reason a stream drops is an engine
-    // that went away, and the backoff grows from there if it stays away.
-    app.wait_ms = 0;
+    // Try again on the next frame: the usual reason a stream drops is an
+    // engine that went away, and the backoff grows from there if it
+    // stays away.
+    app.retry_at_ms = 0;
 }
 
 /// Asks the engine who it is, and records the answer either way. Called
@@ -186,8 +191,10 @@ fn reason(err: anyerror) []const u8 {
 pub fn update(app: *App, msg: Msg) void {
     switch (msg) {
         .retry_now => {
+            // Somebody who has just started their engine should not wait
+            // out a backoff that grew while it was down.
             app.backoff.reset();
-            app.wait_ms = 0;
+            app.retry_at_ms = 0;
             app.connect();
         },
     }
@@ -233,16 +240,7 @@ fn screen(app: *const App, ui: *Ui) void {
 pub fn build(app: *App, f: *zui.Ui.Frame) !void {
     f.title = "melocal";
 
-    // One repeating timer, armed once and left armed: it is what notices
-    // both an engine that is not there and a stream that has dropped.
-    // Frames built by hand have no sources; then there is nothing to arm.
-    if (f.sources) |sources| {
-        if (app.tick == null) app.tick = sources.addTimer(tick_ms, true) catch null;
-    }
-    if (app.tick) |t| for (f.timers) |fired| {
-        if (fired == t) app.onTick();
-    };
-
+    app.reconnect(f);
     app.followEngine(f);
 
     try zui.builder.render(f, app, screen);
@@ -250,30 +248,38 @@ pub fn build(app: *App, f: *zui.Ui.Frame) !void {
 
 /// Reconnects what is not connected, waiting longer after each failure so
 /// a stopped engine is not hammered.
-fn onTick(app: *App) void {
-    if (app.wait_ms > tick_ms) {
-        app.wait_ms -= tick_ms;
+///
+/// Called from `build`, which is where the frame clock is: it asks for
+/// the next frame itself rather than holding a timer.
+fn reconnect(app: *App, f: *zui.Ui.Frame) void {
+    if (app.engine.up and app.stream != null) return;
+
+    if (f.time_ms < app.retry_at_ms) {
+        f.redrawIn(@intCast(app.retry_at_ms - f.time_ms));
         return;
     }
-    app.wait_ms = 0;
 
     if (!app.engine.up) {
         app.connect();
-        if (!app.engine.up) app.wait_ms = app.backoff.next();
+        if (!app.engine.up) app.waitAgain(f);
         return;
     }
 
+    app.openStream();
     if (app.stream == null) {
-        app.openStream();
-        if (app.stream == null) {
-            app.wait_ms = app.backoff.next();
-            return;
-        }
-        // Back after a gap: events were missed, so list again rather than
-        // trusting what was on screen before.
-        app.backoff.reset();
-        app.relist();
+        app.waitAgain(f);
+        return;
     }
+    // Back after a gap: events were missed, so list again rather than
+    // trusting what was on screen before.
+    app.backoff.reset();
+    app.relist();
+}
+
+fn waitAgain(app: *App, f: *zui.Ui.Frame) void {
+    const wait = app.backoff.next();
+    app.retry_at_ms = f.time_ms + wait;
+    f.redrawIn(wait);
 }
 
 /// Watches the event stream's socket and reads it when the frame says it
@@ -330,8 +336,7 @@ fn followEngine(app: *App, f: *zui.Ui.Frame) void {
         return;
     }
 
-    // No stream: `onTick` reopens it, on the one timer that owns
-    // reconnecting. Nothing to arm here.
+    // No stream: `reconnect` reopens it. Nothing to arm here.
 }
 
 /// Collects what a drain found, so the frame can relist once rather than
@@ -516,6 +521,9 @@ test "a dropped stream marks the map as not to be trusted, and backs off" {
     // The map is stale from here until a relist says otherwise, and the
     // screen says so rather than showing old counts as current.
     try testing.expect(app.resyncing);
+    // And the next frame may try at once, rather than waiting out a
+    // backoff that has not been earned yet.
+    try testing.expectEqual(@as(i64, 0), app.retry_at_ms);
 
     // Each reopen waits longer, so a stopped engine is not hammered.
     const first = app.backoff.next();
@@ -553,4 +561,66 @@ test "against the engine on this machine, a reopened stream clears resyncing" {
     try testing.expect(app.stream != null);
     try testing.expect(!app.resyncing);
     try testing.expect(app.counts.running <= app.counts.containers);
+}
+
+test "a down engine is retried on the frame clock, with the wait growing" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+
+    var w: zui.headless.Window = try .open(gpa, 800, 600, 1);
+    defer w.close();
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("DOCKER_HOST", "unix:///definitely/not/a/socket");
+
+    var app = init(gpa, testing.io, &env);
+    defer app.deinit();
+    try testing.expect(!app.engine.up);
+
+    // Half a minute of frame clock with nothing to connect to. Several
+    // attempts fit, and each asks for the next frame itself.
+    w.advance(30_000);
+    try ui.run(testing.io, &w, &app, build);
+
+    // The wait grew rather than staying at its first value: a stopped
+    // engine is retried, but not hammered.
+    try testing.expect(app.backoff.ms > events.Backoff.first);
+    try testing.expect(app.backoff.ms <= events.Backoff.ceiling);
+    // And the next attempt is scheduled, not forgotten.
+    try testing.expect(app.retry_at_ms > 0);
+    try testing.expect(!app.engine.up);
+}
+
+test "a machine that was asleep reconnects on its first frame back" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+
+    var w: zui.headless.Window = try .open(gpa, 800, 600, 1);
+    defer w.close();
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("DOCKER_HOST", "unix:///definitely/not/a/socket");
+
+    var app = init(gpa, testing.io, &env);
+    defer app.deinit();
+
+    w.advance(30_000);
+    try ui.run(testing.io, &w, &app, build);
+    const before = app.retry_at_ms;
+    try testing.expect(before > 0);
+
+    // An hour passes with the lid shut. A deadline on the frame clock is
+    // simply in the past when the machine wakes, so the first frame back
+    // tries at once: there was no timer to miss while it was off. This is
+    // why the reconnect is timed this way and not with `addTimer`.
+    w.advance(60 * 60 * 1000);
+    try ui.run(testing.io, &w, &app, build);
+
+    // It did try again, and moved the deadline on rather than sitting on
+    // a stale one.
+    try testing.expect(app.retry_at_ms > before);
 }
