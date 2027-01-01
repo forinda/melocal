@@ -710,3 +710,124 @@ test "the map is given a rect to draw in" {
     try testing.expect(map.bounds.w > 100);
     try testing.expect(map.bounds.h > 100);
 }
+
+test "the map is a list of nodes to a screen reader, not a picture" {
+    const gpa = testing.allocator;
+    std.Io.Dir.accessAbsolute(testing.io, Docker.default_socket, .{}) catch return error.SkipZigTest;
+
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var w: zui.headless.Window = try .open(gpa, 1200, 900, 1);
+    defer w.close();
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+
+    var app = init(gpa, testing.io, &env);
+    defer app.deinit();
+    if (!app.engine.up) return error.SkipZigTest;
+
+    try ui.run(testing.io, &w, &app, build);
+
+    // A picture of a graph says nothing. The map is a list, and the
+    // nodes on it are items with what they are and how they are.
+    const map = try zui.testing.Finder.of(&ui).one(.{ .label = "The map" });
+    try testing.expectEqual(zui.semantics.Role.list, map.role);
+
+    const every = try zui.testing.Finder.of(&ui).all(gpa, .{ .role = .list_item });
+    defer gpa.free(every);
+    // The links panel beside the map is a list of items too, so the
+    // ones belonging to the map are picked out by where they are.
+    const items = try onTheMap(gpa, every, map.bounds);
+    defer gpa.free(items);
+    try testing.expect(items.len > 0);
+
+    // Each item says its name, what kind of thing it is, what state it
+    // is in and how many links touch it: enough to know without seeing.
+    for (items) |item| {
+        var commas: usize = 0;
+        for (item.label) |c| commas += @intFromBool(c == ',');
+        if (commas < 3 or !(std.mem.endsWith(u8, item.label, "links") or
+            std.mem.endsWith(u8, item.label, "link")))
+        {
+            std.debug.print("\nnot described as a node: \"{s}\"\n", .{item.label});
+            return error.NotDescribed;
+        }
+    }
+
+    var audit = try zui.testing.audit(gpa, .fromUi(&ui, w.bitmap()));
+    defer audit.deinit();
+    try audit.expectAccessible(.{});
+}
+
+test "a bad node says why on the map, not only in the panel" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+    var w: zui.headless.Window = try .open(gpa, 1200, 900, 1);
+    defer w.close();
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    // No engine, so nothing is listed and the map below is the only
+    // thing on it. Without this the real engine's snapshot would be
+    // built first and then leaked when this one replaced it.
+    try env.put("DOCKER_HOST", "unix:///definitely/not/a/socket");
+
+    var app = init(gpa, testing.io, &env);
+    defer app.deinit();
+
+    // A map of one failed container, built by hand so the test does not
+    // need a broken container on the real machine.
+    var g: melocal.graph.Graph = .init(gpa);
+    try g.add(.{
+        .id = "container:broken",
+        .layout_key = "local docker//compose_service/shop_db",
+        .engine = .docker,
+        .context = "local docker",
+        .kind = "container",
+        .name = "shop-db-1",
+        .group = "shop",
+        .status = .failed,
+        .reason = "Exited (1) 2 minutes ago",
+        .labels = .{},
+    });
+    g.seq = 1;
+    app.graph = g;
+    // The canvas is only drawn when there is an engine to draw one
+    // for; without this the screen shows "try again" and has no map.
+    app.engine.up = true;
+    app.layout_memory = .init(gpa);
+    app.placement = try melocal.view.layout.place(gpa, &app.graph.?, &app.layout_memory.?);
+
+    try ui.run(testing.io, &w, &app, build);
+
+    // The reason reaches the screen reader as the node's value, which
+    // is where somebody looking at the map finds out what went wrong
+    // without having to select it first.
+    const map = try zui.testing.Finder.of(&ui).one(.{ .label = "The map" });
+    const every = try zui.testing.Finder.of(&ui).all(gpa, .{ .role = .list_item });
+    defer gpa.free(every);
+    const items = try onTheMap(gpa, every, map.bounds);
+    defer gpa.free(items);
+    var found = false;
+    for (items) |item| {
+        if (std.mem.indexOf(u8, item.label, "shop-db-1") == null) continue;
+        found = true;
+        try testing.expect(std.mem.indexOf(u8, item.label, "failed") != null);
+        try testing.expectEqualStrings("Exited (1) 2 minutes ago", item.value);
+    }
+    try testing.expect(found);
+}
+
+/// The semantic nodes lying inside the map's rect.
+fn onTheMap(gpa: std.mem.Allocator, nodes: []const zui.semantics.Node, map: zui.DrawList.Rect) ![]zui.semantics.Node {
+    var out: std.ArrayList(zui.semantics.Node) = .empty;
+    errdefer out.deinit(gpa);
+    for (nodes) |n| {
+        if (n.bounds.x >= map.x and n.bounds.y >= map.y and
+            n.bounds.x + n.bounds.w <= map.x + map.w + 1 and
+            n.bounds.y + n.bounds.h <= map.y + map.h + 1) try out.append(gpa, n);
+    }
+    return out.toOwnedSlice(gpa);
+}

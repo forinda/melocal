@@ -29,6 +29,7 @@ const App = @import("../App.zig");
 const Graph = @import("../../graph/Graph.zig");
 const links = @import("links.zig");
 const layout = @import("layout.zig");
+const status_look = @import("status.zig");
 
 const Ui = zui.builder.Ui(App);
 const Rect = zui.DrawList.Rect;
@@ -162,6 +163,8 @@ fn centre(v: *const View, rect: Rect, scale: f32, box: Box) zui.DrawList.Point {
 /// drawn, and this much taller again before the line under it is.
 pub const name_floor = 22;
 pub const caption_floor = 40;
+/// A glyph is a single character, so it fits where a name would not.
+pub const glyph_floor = 12;
 
 /// How far an arrow key pans, in document units.
 pub const key_pan = 80;
@@ -247,6 +250,49 @@ pub fn alongEdge(p: *const Placement, g: *const Graph, from: usize, after: ?usiz
 fn boxOfId(p: *const Placement, g: *const Graph, id: []const u8) ?usize {
     const node = g.by_id.get(id) orelse return null;
     return p.boxOfNode(node);
+}
+
+/// How long a dash is, and the gap after it, in pixels.
+pub const dash_len = 6;
+pub const dash_gap = 4;
+
+/// A straight line, broken into dashes.
+///
+/// zui's draw list has no dashed line, so it is made of short ones. The
+/// cost is one command per dash, which is why a dashed edge is only
+/// drawn when it is long enough to tell apart from a solid one.
+fn dashedLine(f: *zui.Ui.Frame, from: zui.DrawList.Point, to: zui.DrawList.Point, width: f32, color: zui.Color, scale: f32) !void {
+    const dx = to.x - from.x;
+    const dy = to.y - from.y;
+    const len = @sqrt(dx * dx + dy * dy);
+    const step = (dash_len + dash_gap) * scale;
+    if (len < step or !std.math.isFinite(len)) {
+        return f.draw(.{ .line = .{ .from = from, .to = to, .width = width, .color = color } });
+    }
+    const ux = dx / len;
+    const uy = dy / len;
+    var at: f32 = 0;
+    while (at < len) : (at += step) {
+        const end = @min(len, at + dash_len * scale);
+        try f.draw(.{ .line = .{
+            .from = .{ .x = from.x + ux * at, .y = from.y + uy * at },
+            .to = .{ .x = from.x + ux * end, .y = from.y + uy * end },
+            .width = width,
+            .color = color,
+        } });
+    }
+}
+
+/// A rectangle's outline, broken into dashes.
+fn dashedRect(f: *zui.Ui.Frame, r: Rect, width: f32, color: zui.Color, scale: f32) !void {
+    const tl: zui.DrawList.Point = .{ .x = r.x, .y = r.y };
+    const tr: zui.DrawList.Point = .{ .x = r.x + r.w, .y = r.y };
+    const br: zui.DrawList.Point = .{ .x = r.x + r.w, .y = r.y + r.h };
+    const bl: zui.DrawList.Point = .{ .x = r.x, .y = r.y + r.h };
+    try dashedLine(f, tl, tr, width, color, scale);
+    try dashedLine(f, tr, br, width, color, scale);
+    try dashedLine(f, br, bl, width, color, scale);
+    try dashedLine(f, bl, tl, width, color, scale);
 }
 
 /// Takes the canvas's input and draws it.
@@ -468,20 +514,29 @@ fn paint(
         if (r.x + r.w < rect.x or r.y + r.h < rect.y or r.x > rect.x + rect.w or r.y > rect.y + rect.h) continue;
 
         const node = g.nodes.items[box.node];
+        const look = status_look.look(node.status);
+        const look_color = look.color(f.theme);
+        const radius = @max(2, 4 * f.scale);
+
         try f.draw(.{ .rect = .{
             .bounds = r,
             .color = f.theme.colors.surface,
-            .radius = .all(@max(2, 4 * f.scale)),
+            .radius = .all(radius),
         } });
-        // Status is never colour alone: the border says it and the label
-        // spells it out, so it survives a colour-blind reader and a
-        // greyscale screenshot. #23 adds the shape.
-        if (node.status.isBad()) {
+
+        // The border carries the status by its shape before its colour:
+        // how thick it is, and whether it is broken. This is what is
+        // left when the map is zoomed too far out for a word or a
+        // glyph, and it is why status is legible at any distance.
+        const stroke = look.stroke.width(f.scale);
+        if (look.stroke.dashes()) {
+            try dashedRect(f, r, stroke, look_color, f.scale);
+        } else {
             try f.draw(.{ .border = .{
                 .bounds = r,
-                .color = f.theme.colors.invalid,
-                .width = t,
-                .radius = .all(@max(2, 4 * f.scale)),
+                .color = look_color,
+                .width = stroke,
+                .radius = .all(radius),
             } });
         }
 
@@ -490,23 +545,51 @@ fn paint(
         // for a line, and the second line needs room for two. Zoomed
         // out the map is shapes and links, which is what it is for at
         // that distance anyway.
-        if (r.h > name_floor * f.scale) {
+        // The glyph goes in before the name, and is culled last of the
+        // three: when a box is too small for words it is the only thing
+        // besides the border still saying what state this is in.
+        var text_right = r.x + r.w - 6 * f.scale;
+        if (look.glyph.len > 0 and r.h > glyph_floor * f.scale) {
+            const side = @min(r.h, glyph_floor * f.scale);
+            try zui.widgets.labelDraw(f, .{
+                .x = r.x + r.w - side - 2 * f.scale,
+                .y = r.y + 2 * f.scale,
+                .w = side,
+                .h = side,
+            }, look.glyph, .{ .color = look_color });
+            text_right -= side;
+        }
+
+        // Text is most of what a frame costs here, so none of it is
+        // drawn at a size it could not be read at: a name needs room
+        // for a line, and the second line needs room for two. Zoomed
+        // out the map is shapes and links, which is what it is for at
+        // that distance anyway.
+        const text_w = text_right - (r.x + 6 * f.scale);
+        if (r.h > name_floor * f.scale and text_w > 0) {
             try zui.widgets.labelDraw(f, .{
                 .x = r.x + 6 * f.scale,
                 .y = r.y + 4 * f.scale,
-                .w = r.w - 12 * f.scale,
+                .w = text_w,
                 .h = @min(r.h, name_floor * f.scale),
             }, node.name, .{ .color = f.theme.colors.text });
         }
-        if (r.h > caption_floor * f.scale) {
+        if (r.h > caption_floor * f.scale and text_w > 0) {
+            // What it is when nothing is wrong, and what is wrong when
+            // something is: a reason belongs on the map, not only in
+            // the panel, because the map is where somebody is looking.
+            const under: []const u8 = if (node.status.isBad())
+                if (node.reason) |why| why else look.word
+            else
+                node.kind;
             try zui.widgets.labelDraw(f, .{
                 .x = r.x + 6 * f.scale,
                 .y = r.y + r.h / 2,
-                .w = r.w - 12 * f.scale,
+                .w = text_w,
                 .h = r.h / 2,
-            }, if (node.status.isBad()) @tagName(node.status) else node.kind, .{
+            }, under, .{
                 .role = .caption,
-                .color = f.theme.colors.text_muted,
+                .color = if (node.status.isBad()) look_color else f.theme.colors.text_muted,
             });
         }
 
@@ -539,11 +622,64 @@ fn paint(
         "";
     try f.describe(.{
         .id = id,
-        .role = .image,
+        .role = .list,
         .label = "The map",
         .value = picked,
         .bounds = rect,
     });
+
+    // A picture of a graph is nothing to a screen reader, so the map is
+    // also a list: every node in view, what it is, how it is, and what
+    // it is joined to. The list beside the map covers the links on
+    // their own; this covers the nodes.
+    //
+    // Only what is on screen, and at most `described_at_most` of it: a
+    // reader moves the selection with the keys and the view follows, so
+    // this is the same thing the map itself shows rather than a
+    // thousand items nobody can get through.
+    var said: usize = 0;
+    for (p.boxes.items, 0..) |box, n| {
+        if (said >= described_at_most) break;
+        const r = toScreen(v, rect, f.scale, box);
+        if (r.x + r.w < rect.x or r.y + r.h < rect.y or r.x > rect.x + rect.w or r.y > rect.y + rect.h) continue;
+        said += 1;
+
+        const node = g.nodes.items[box.node];
+        const look = status_look.look(node.status);
+        const joined = linkCount(g, p, n);
+        try f.describe(.{
+            .role = .list_item,
+            .label = ui_text(f, node, look.word, joined),
+            .value = if (node.status.isBad()) (node.reason orelse "") else "",
+            .selected = v.selected == n,
+            .invalid = node.status.isBad(),
+            .bounds = r,
+        });
+    }
+}
+
+/// The most nodes described to a screen reader in one frame.
+pub const described_at_most = 200;
+
+/// "web, container, running, 3 links" — what one node is, said once.
+fn ui_text(f: *zui.Ui.Frame, node: anytype, word: []const u8, joined: usize) []const u8 {
+    return std.fmt.allocPrint(f.arena, "{s}, {s}, {s}, {d} {s}", .{
+        node.name,
+        node.kind,
+        word,
+        joined,
+        if (joined == 1) "link" else "links",
+    }) catch node.name;
+}
+
+/// How many links touch a node.
+fn linkCount(g: *const Graph, p: *const Placement, box: usize) usize {
+    const id = g.nodes.items[p.boxes.items[box].node].id;
+    var n: usize = 0;
+    for (g.edges.items) |edge| {
+        if (std.mem.eql(u8, edge.from, id) or std.mem.eql(u8, edge.to, id)) n += 1;
+    }
+    return n;
 }
 
 fn describe(f: *zui.Ui.Frame, id: Id, rect: Rect, text: []const u8) !void {
