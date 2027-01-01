@@ -74,7 +74,7 @@ pub fn add(g: *Graph, node: Node) Error!void {
         .group = if (node.group) |group| try a.dupe(u8, group) else null,
         .status = node.status,
         .reason = if (node.reason) |reason| try a.dupe(u8, reason) else null,
-        .labels = node.labels,
+        .labels = if (node.labels) |labels| try dupeLabels(a, labels) else null,
     };
 
     const index = g.nodes.items.len;
@@ -84,6 +84,27 @@ pub fn add(g: *Graph, node: Node) Error!void {
     try g.by_id.put(a, copy.id, index);
     try appendIndex(&g.by_layout_key, a, copy.layout_key, index);
     if (copy.group) |group| try appendIndex(&g.by_group, a, group, index);
+}
+
+/// Copies a label map, keys and values, into the snapshot's arena.
+///
+/// `StringMap` holds slices, so assigning the struct keeps the caller's
+/// bytes: for a node built from a Docker reply that is the reply's
+/// buffer, freed as soon as the relist returns. Every other string in
+/// `add` is duped and this one was not, which is the kind of gap a test
+/// that does not look at labels will never find.
+fn dupeLabels(a: std.mem.Allocator, labels: model.StringMap) Error!model.StringMap {
+    var copy: model.StringMap = .{};
+    try copy.map.ensureTotalCapacity(a, labels.map.count());
+
+    var it = labels.map.iterator();
+    while (it.next()) |entry| {
+        copy.map.putAssumeCapacity(
+            try a.dupe(u8, entry.key_ptr.*),
+            try a.dupe(u8, entry.value_ptr.*),
+        );
+    }
+    return copy;
 }
 
 fn appendIndex(
@@ -372,15 +393,35 @@ test "a snapshot owns its strings, so its source can be thrown away" {
     // JSON reply that is freed as soon as the relist returns.
     {
         var scratch: std.heap.ArenaAllocator = .init(gpa);
-        const temporary = try scratch.allocator().dupe(u8, "shop-db-1");
-        const id = try scratch.allocator().dupe(u8, "26ed251dd36a");
-        try g.add(aContainer(id, "k", temporary, "shop"));
+        const sa = scratch.allocator();
+        const temporary = try sa.dupe(u8, "shop-db-1");
+        const id = try sa.dupe(u8, "26ed251dd36a");
+
+        // Labels too. They are the easiest part to forget, because
+        // assigning the map compiles and looks like the rest: a snapshot
+        // that kept the caller's map would read a freed JSON buffer the
+        // first time anything grouped by a Compose label.
+        var labels: model.StringMap = .{};
+        try labels.map.put(sa, try sa.dupe(u8, "com.docker.compose.project"), try sa.dupe(u8, "shop"));
+        try labels.map.put(sa, try sa.dupe(u8, "com.docker.compose.service"), try sa.dupe(u8, "db"));
+
+        var node_in: Node = aContainer(id, "k", temporary, "shop");
+        node_in.labels = labels;
+        try g.add(node_in);
+
         scratch.deinit();
     }
 
-    // If `add` had kept the caller's bytes, this would read freed memory.
-    try testing.expectEqualStrings("shop-db-1", g.byId("26ed251dd36a").?.name);
-    try testing.expectEqualStrings("26ed251dd36a", g.byId("26ed251dd36a").?.id);
+    // If `add` had kept the caller's bytes, every one of these would read
+    // freed memory.
+    const found = g.byId("26ed251dd36a").?;
+    try testing.expectEqualStrings("shop-db-1", found.name);
+    try testing.expectEqualStrings("26ed251dd36a", found.id);
+
+    const labels = found.labels.?;
+    try testing.expectEqual(@as(usize, 2), labels.map.count());
+    try testing.expectEqualStrings("shop", labels.map.get("com.docker.compose.project").?);
+    try testing.expectEqualStrings("db", labels.map.get("com.docker.compose.service").?);
 }
 
 test "a resync drops the whole previous graph" {
