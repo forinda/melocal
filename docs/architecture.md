@@ -73,6 +73,22 @@ container that no longer exists.
 With no process boundary, steps 1 to 3 are an internal sequence rather than a wire protocol. The numbering
 stays anyway: it is what makes a missed update detectable instead of invisible.
 
+## Checking the stop-and-start path
+
+Killing the engine the machine actually uses would stop whatever is running on
+it, so `tools/throwaway-engine.sh` starts a rootless dockerd with its own
+socket, data-root and exec-root, to be killed freely:
+
+```sh
+DOCKER_HOST=$(tools/throwaway-engine.sh start /tmp/throwaway) ZUI_DEBUG=1 zig build run
+# kill it, watch melocal say it is resyncing, start it again, watch it recover
+tools/throwaway-engine.sh stop /tmp/throwaway
+```
+
+This is what found the reconnect deadlock: two timers sharing one field, one
+removing what the other armed. Unit tests did not, and could not — both halves
+were right on their own.
+
 ## How an action runs
 
 1. Ask the planner for a plan: the equivalent command, the diff, the affected resources, the safety level.

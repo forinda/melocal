@@ -515,3 +515,118 @@ test "a healthy stream does not grow without bound" {
     try testing.expect(chunks.buf.capacity <= recorded.len * 2);
     try testing.expect(chunks.payload.capacity <= Chunks.max_chunk);
 }
+
+/// A stand-in engine on a unix socket, for the cases a real one cannot be
+/// made to produce on demand: hanging up mid-stream, and refusing.
+///
+/// Runs on its own thread because `accept` waits. Only the tests use it.
+const StubEngine = struct {
+    server: Io.net.Server,
+    thread: ?std.Thread = null,
+    path: []const u8,
+    /// Sent after the head, before the hang-up.
+    body: []const u8,
+    /// Status line to answer with.
+    status: []const u8 = "HTTP/1.1 200 OK",
+
+    /// Listens, but does not serve yet: the thread takes a pointer to the
+    /// stub, so it cannot be spawned until the caller owns it. Spawning
+    /// inside here would hand the thread the address of a local that is
+    /// about to be copied out and go away.
+    fn listen(io: Io, path: []const u8, body: []const u8, status: []const u8) !StubEngine {
+        const address: Io.net.UnixAddress = try .init(path);
+        return .{
+            .server = try address.listen(io, .{}),
+            .path = path,
+            .body = body,
+            .status = status,
+        };
+    }
+
+    fn spawn(stub: *StubEngine, io: Io) !void {
+        stub.thread = try std.Thread.spawn(.{}, serve, .{ stub, io });
+    }
+
+    /// Answers one connection, then closes it: that close is the
+    /// "engine hung up" every reconnect path turns on.
+    fn serve(stub: *StubEngine, io: Io) void {
+        const conn = stub.server.accept(io) catch return;
+        defer conn.close(io);
+
+        var buf: [4096]u8 = undefined;
+        var reader = conn.reader(io, &buf);
+        _ = reader.interface.fill(1) catch {};
+
+        var out: [8192]u8 = undefined;
+        var writer = conn.writer(io, &out);
+        writer.interface.print("{s}\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\n{s}", .{
+            stub.status, stub.body,
+        }) catch return;
+        writer.interface.flush() catch return;
+    }
+
+    fn stop(stub: *StubEngine, io: Io) void {
+        if (stub.thread) |t| t.join();
+        stub.server.deinit(io);
+        std.Io.Dir.cwd().deleteFile(io, stub.path) catch {};
+    }
+};
+
+test "an engine that hangs up mid-stream ends the stream" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const path = try std.fmt.allocPrintSentinel(arena, "/tmp/melocal-stub-{d}.sock", .{std.Thread.getCurrentId()}, 0);
+    std.Io.Dir.cwd().deleteFile(io, path) catch {};
+
+    // Two whole events, then the connection closes: bytes worth reading
+    // arrive before the hang-up, and both must be seen.
+    var stub = try StubEngine.listen(io, path, recorded, "HTTP/1.1 200 OK");
+    defer stub.stop(io);
+    try stub.spawn(io);
+
+    var stream = try Stream.open(gpa, io, path, Client.api_max);
+    defer stream.close();
+
+    var collected: Collected = .{ .gpa = gpa };
+    defer collected.list.deinit(gpa);
+
+    // Drain until the engine is gone, as a frame would across several
+    // readable notifications.
+    var rounds: usize = 0;
+    while (!stream.ended and rounds < 50) : (rounds += 1) {
+        _ = stream.drain(arena, &collected, Collected.take) catch break;
+    }
+
+    // The hang-up was noticed, and nothing that arrived was lost.
+    try testing.expect(stream.ended);
+    try testing.expect(collected.list.items.len >= 6);
+    try testing.expectEqualStrings("create", collected.list.items[0].Action);
+}
+
+test "an engine that refuses is an error, not a silent empty stream" {
+    const gpa = testing.allocator;
+    const io = testing.io;
+
+    var arena_state: std.heap.ArenaAllocator = .init(gpa);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const path = try std.fmt.allocPrintSentinel(arena, "/tmp/melocal-stub-refuse-{d}.sock", .{std.Thread.getCurrentId()}, 0);
+    std.Io.Dir.cwd().deleteFile(io, path) catch {};
+
+    var stub = try StubEngine.listen(io, path, "", "HTTP/1.1 503 Service Unavailable");
+    defer stub.stop(io);
+    try stub.spawn(io);
+
+    try testing.expectError(error.EngineRefused, Stream.open(gpa, io, path, Client.api_max));
+}
+
+test "a socket with nothing behind it does not open a stream" {
+    const gpa = testing.allocator;
+    try testing.expect(std.meta.isError(Stream.open(gpa, testing.io, "/definitely/not/a/socket", Client.api_max)));
+}

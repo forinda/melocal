@@ -14,8 +14,11 @@ const events = @import("../docker/events.zig");
 
 const App = @This();
 
-/// How long to wait before trying an engine that did not answer again.
-const retry_ms = 3_000;
+/// How often the app looks at whether it needs to reconnect. One timer
+/// drives both the engine and the stream: two timers sharing one field,
+/// with one removing what the other armed, is how the reconnect deadlocked
+/// the first time.
+const tick_ms = 500;
 
 /// What the engine is running, counted from the last snapshot. The graph
 /// itself is #17; until then this is enough to prove the pipeline: a
@@ -51,8 +54,11 @@ gpa: std.mem.Allocator,
 io: std.Io,
 docker: Docker,
 engine: Engine = .{},
-/// Set while the engine is down, so the retry is armed only once.
-retry: ?zui.Sources.Timer = null,
+/// The one repeating timer, armed once.
+tick: ?zui.Sources.Timer = null,
+/// How much longer to wait before the next attempt, counted down by the
+/// tick. Zero means try now.
+wait_ms: u32 = 0,
 
 /// The live event stream, while there is one.
 stream: ?events.Stream = null,
@@ -141,6 +147,9 @@ fn dropStream(app: *App) void {
     app.stream = null;
     app.watching = false;
     app.resyncing = true;
+    // Try again promptly: the usual reason a stream drops is an engine
+    // that went away, and the backoff grows from there if it stays away.
+    app.wait_ms = 0;
 }
 
 /// Asks the engine who it is, and records the answer either way. Called
@@ -176,7 +185,11 @@ fn reason(err: anyerror) []const u8 {
 
 pub fn update(app: *App, msg: Msg) void {
     switch (msg) {
-        .retry_now => app.connect(),
+        .retry_now => {
+            app.backoff.reset();
+            app.wait_ms = 0;
+            app.connect();
+        },
     }
 }
 
@@ -220,25 +233,47 @@ fn screen(app: *const App, ui: *Ui) void {
 pub fn build(app: *App, f: *zui.Ui.Frame) !void {
     f.title = "melocal";
 
-    // Retry while the engine is down, and stop once it answers. Frames
-    // built by hand have no sources; then there is nothing to arm.
+    // One repeating timer, armed once and left armed: it is what notices
+    // both an engine that is not there and a stream that has dropped.
+    // Frames built by hand have no sources; then there is nothing to arm.
     if (f.sources) |sources| {
-        if (app.engine.up) {
-            if (app.retry) |t| {
-                sources.removeTimer(t);
-                app.retry = null;
-            }
-        } else if (app.retry == null) {
-            app.retry = sources.addTimer(retry_ms, true) catch null;
-        }
+        if (app.tick == null) app.tick = sources.addTimer(tick_ms, true) catch null;
     }
-    if (app.retry) |t| for (f.timers) |fired| {
-        if (fired == t) app.connect();
+    if (app.tick) |t| for (f.timers) |fired| {
+        if (fired == t) app.onTick();
     };
 
     app.followEngine(f);
 
     try zui.builder.render(f, app, screen);
+}
+
+/// Reconnects what is not connected, waiting longer after each failure so
+/// a stopped engine is not hammered.
+fn onTick(app: *App) void {
+    if (app.wait_ms > tick_ms) {
+        app.wait_ms -= tick_ms;
+        return;
+    }
+    app.wait_ms = 0;
+
+    if (!app.engine.up) {
+        app.connect();
+        if (!app.engine.up) app.wait_ms = app.backoff.next();
+        return;
+    }
+
+    if (app.stream == null) {
+        app.openStream();
+        if (app.stream == null) {
+            app.wait_ms = app.backoff.next();
+            return;
+        }
+        // Back after a gap: events were missed, so list again rather than
+        // trusting what was on screen before.
+        app.backoff.reset();
+        app.relist();
+    }
 }
 
 /// Watches the event stream's socket and reads it when the frame says it
@@ -295,11 +330,8 @@ fn followEngine(app: *App, f: *zui.Ui.Frame) void {
         return;
     }
 
-    // No stream: reopen it, backing off so a stopped engine is not
-    // hammered, and relist once it is back because events were missed.
-    if (app.retry == null and app.engine.up) {
-        app.retry = sources.addTimer(app.backoff.next(), false) catch null;
-    }
+    // No stream: `onTick` reopens it, on the one timer that owns
+    // reconnecting. Nothing to arm here.
 }
 
 /// Collects what a drain found, so the frame can relist once rather than
@@ -465,4 +497,60 @@ test "against the engine on this machine, the app counts it and watches the stre
     // And the counts reached the screen.
     _ = try zui.testing.Finder.of(&ui).one(.{ .label_contains = "containers," });
     _ = try zui.testing.Finder.of(&ui).one(.{ .label_contains = "Live ·" });
+}
+
+test "a dropped stream marks the map as not to be trusted, and backs off" {
+    const gpa = testing.allocator;
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    try env.put("DOCKER_HOST", "unix:///definitely/not/a/socket");
+
+    var app = init(gpa, testing.io, &env);
+    defer app.deinit();
+
+    // Nothing to drop yet, and dropping is still safe to call.
+    app.dropStream();
+    try testing.expect(app.stream == null);
+    try testing.expect(!app.watching);
+    // The map is stale from here until a relist says otherwise, and the
+    // screen says so rather than showing old counts as current.
+    try testing.expect(app.resyncing);
+
+    // Each reopen waits longer, so a stopped engine is not hammered.
+    const first = app.backoff.next();
+    const second = app.backoff.next();
+    try testing.expect(second > first);
+
+    // A relist against a dead engine leaves the counts alone and keeps
+    // saying it is resyncing: it must not claim an empty machine.
+    app.counts = .{ .containers = 7, .running = 3 };
+    app.relist();
+    try testing.expectEqual(@as(usize, 7), app.counts.containers);
+    try testing.expect(app.resyncing);
+}
+
+test "against the engine on this machine, a reopened stream clears resyncing" {
+    const gpa = testing.allocator;
+    std.Io.Dir.accessAbsolute(testing.io, Docker.default_socket, .{}) catch return error.SkipZigTest;
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+
+    var app = init(gpa, testing.io, &env);
+    defer app.deinit();
+    if (!app.engine.up) return error.SkipZigTest;
+
+    app.dropStream();
+    try testing.expect(app.resyncing);
+    try testing.expect(app.stream == null);
+
+    // What the frame does once the backoff has elapsed: open it again and
+    // list, because events were missed while it was gone.
+    app.openStream();
+    app.relist();
+
+    try testing.expect(app.stream != null);
+    try testing.expect(!app.resyncing);
+    try testing.expect(app.counts.running <= app.counts.containers);
 }
