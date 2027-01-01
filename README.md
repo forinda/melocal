@@ -18,6 +18,23 @@ zig build run     # open the window
 zig build test    # the tests, headless, no compositor needed
 ```
 
+## Looking inside a running melocal
+
+zui starts a debug server when `ZUI_DEBUG` is set, so a running window can be
+read and driven over a unix socket — handy for checking a change without
+squinting at pixels, and for agents.
+
+```sh
+ZUI_DEBUG=1 zig build run
+# $XDG_RUNTIME_DIR/zui/melocal-<pid>.sock, as the log says
+printf '{"jsonrpc":"2.0","id":1,"method":"tree"}\n' \
+  | socat - UNIX-CONNECT:$XDG_RUNTIME_DIR/zui/melocal-*.sock
+```
+
+`tree` gives the screen as its semantic nodes, which is what a screen reader
+reads. `about`, `stats`, `audit`, `screenshot`, `log`, `events`, and
+`click`/`type`/`key`/`fire` to drive it.
+
 Built on [zui](https://github.com/forinda/z-ui), a desktop UI framework written from scratch in Zig.
 One Zig binary, no browser engine, no separate service. **Linux and Wayland only**, because that is where
 zui runs today.

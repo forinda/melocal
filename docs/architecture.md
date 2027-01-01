@@ -51,6 +51,14 @@ Two rules about that tree:
   that knows the equivalent command. This is the one piece of the spec's two-process design worth keeping
   now that the process boundary is gone, because the boundary was what used to enforce it.
 
+## Reading a running melocal
+
+`ZUI_DEBUG=1` starts zui's debug server: JSON-RPC over
+`$XDG_RUNTIME_DIR/zui/melocal-<pid>.sock`, needing no code here. It is how the
+event stream was checked end to end — `tree` before and after a container
+started, rather than log lines added and taken out again. Prefer it to
+temporary logging.
+
 ## How the map stays live
 
 The engines are the only source of truth. Live state is never written to disk, so the app cannot draw a
