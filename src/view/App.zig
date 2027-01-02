@@ -23,6 +23,7 @@ const canvas_part = @import("parts/canvas.zig");
 const table_part = @import("parts/table.zig");
 const status_part = @import("parts/status.zig");
 const filter_part = @import("parts/filter.zig");
+const chart_part = @import("parts/chart.zig");
 const trace_part = @import("parts/trace.zig");
 const views_part = @import("parts/views.zig");
 
@@ -87,6 +88,13 @@ retry_at_ms: i64 = 0,
 split_at: f32 = 0.72,
 /// The rail's share of the window's width.
 rail_at: f32 = 0.22,
+/// Where the nav ends, as a share of the window.
+///
+/// Held as a share because that is what a zui split takes, and
+/// clamped back to a pixel range every frame: a nav is a list of ten
+/// short words, so it wants the same width on a laptop and on a
+/// 4K screen, and a share alone would give it a third of the latter.
+nav_at: f32 = 0.19,
 /// What that share is while the rail is shut. A field because
 /// `ui.split` binds to one, and never moved.
 rail_shut: f32 = 0,
@@ -94,6 +102,15 @@ rail_shut: f32 = 0,
 rail_open: bool = true,
 /// Whether the window is wide enough for the detail panel at all.
 panel_fits: bool = true,
+/// Whether there is room for the filter rail beside the nav.
+///
+/// Same idea as `panel_fits`: on a narrow window the nav, the rail
+/// and a usable stage cannot all fit, and something has to stand
+/// down. The rail goes rather than the nav, because navigation is
+/// how somebody gets anywhere and the filter is a refinement of where
+/// they already are. The wish to have it open is kept, so it comes
+/// back when the window does.
+rail_fits: bool = true,
 panel_open: bool = true,
 /// Settings on disk, or null when they could not be opened at all. A
 /// melocal that cannot write its config is still a working melocal, so
@@ -286,6 +303,19 @@ panel_line: zui.Color = .hex(0x000000),
 /// Whether the rail's folded sections are open.
 views_open: bool = false,
 map_options_open: bool = false,
+/// Which screen is open, as the nav rail's picked row.
+///
+/// Held as an index because that is what a zui list hands back, and
+/// a list is what the rail is: one widget, with its keyboard and its
+/// accessible name already right.
+nav_pick: usize = 0,
+/// What that was last frame, so a move can be told from a repeat.
+nav_shown: usize = 0,
+/// Which things need attention, by their index in the snapshot,
+/// newest first. Rebuilt with the rows.
+trouble: std.ArrayList(usize) = .empty,
+/// Which row of that list is picked.
+trouble_pick: usize = 0,
 /// Which row of the rail's list is picked.
 rail_pick: usize = 0,
 /// What that was last frame, so a move can be told from a repeat.
@@ -309,6 +339,90 @@ selected_link: usize = 0,
 /// The last event, for the status line: proof the stream is live.
 last_event: [96]u8 = undefined,
 last_event_len: usize = 0,
+
+/// One screen of the app (#49).
+///
+/// The map answers "what is this attached to", which is the third
+/// question somebody has. The first is "is anything wrong", and the
+/// overview answers that, so it is where melocal opens.
+pub const Page = enum {
+    overview,
+    insights,
+    gpu,
+    map,
+    containers,
+    images,
+    volumes,
+    networks,
+    logs,
+    settings,
+
+    /// What the rail calls it.
+    pub fn name(p: Page) []const u8 {
+        return switch (p) {
+            .overview => "Overview",
+            .insights => "Insights",
+            .gpu => "GPU",
+            .map => "Map",
+            .containers => "Containers",
+            .images => "Images",
+            .volumes => "Volumes",
+            .networks => "Networks",
+            .logs => "Logs",
+            .settings => "Settings",
+        };
+    }
+
+    /// Its icon in the rail.
+    pub fn icon(p: Page) zui.icons.Icon {
+        const lucide = zui.icons.lucide;
+        return switch (p) {
+            .overview => lucide.layout_dashboard,
+            .insights => lucide.chart_pie,
+            .gpu => lucide.cpu,
+            .map => lucide.map,
+            .containers => lucide.container,
+            .images => lucide.layers,
+            .volumes => lucide.hard_drive,
+            .networks => lucide.network,
+            .logs => lucide.scroll_text,
+            .settings => lucide.settings,
+        };
+    }
+
+    /// Whether the filter rail and the links panel belong on this
+    /// page.
+    ///
+    /// They are the map's and the table's furniture: the filter
+    /// narrows what is drawn and the panel says what the selection
+    /// is attached to. On the overview or in settings neither has
+    /// anything to act on, and a control that does nothing is worse
+    /// than no control, because somebody will type in it and wonder
+    /// why nothing happened.
+    pub fn browsing(p: Page) bool {
+        return switch (p) {
+            .map, .containers, .images, .volumes, .networks => true,
+            .overview, .insights, .gpu, .logs, .settings => false,
+        };
+    }
+
+    /// The kind of thing this page lists, for the four that are a
+    /// list of one kind. The rest narrow nothing.
+    pub fn kind(p: Page) ?[]const u8 {
+        return switch (p) {
+            .containers => "container",
+            .images => "image",
+            .volumes => "volume",
+            .networks => "network",
+            else => null,
+        };
+    }
+
+    /// How many screens there are. `std.meta.fields` is gone in Zig
+    /// 0.17, and `@typeInfo` spelled out at three call sites reads
+    /// worse than a name.
+    pub const count = @typeInfo(Page).@"enum".field_names.len;
+};
 
 /// One end of a link the selected node has.
 pub const Side = struct {
@@ -346,6 +460,10 @@ pub const Msg = enum {
     zoom_in,
     zoom_out,
     zoom_fit,
+    go_containers,
+    go_images,
+    go_volumes,
+    go_networks,
 };
 
 /// Which engine or cluster the window is acting on, and the colour that
@@ -455,6 +573,7 @@ pub fn deinit(app: *App) void {
     app.filter_query.deinit(app.gpa);
     app.group_label.deinit(app.gpa);
     app.view_name.deinit(app.gpa);
+    app.trouble.deinit(app.gpa);
     app.needs.deinit(app.gpa);
     app.needed_by.deinit(app.gpa);
     app.view_note.deinit(app.gpa);
@@ -724,6 +843,10 @@ pub fn update(app: *App, msg: Msg) void {
         .zoom_in => app.view.zoom_by += 3,
         .zoom_out => app.view.zoom_by -= 3,
         .zoom_fit => app.view.framed = false,
+        .go_containers => app.nav_pick = @backingInt(Page.containers),
+        .go_images => app.nav_pick = @backingInt(Page.images),
+        .go_volumes => app.nav_pick = @backingInt(Page.volumes),
+        .go_networks => app.nav_pick = @backingInt(Page.networks),
         .retry_now => {
             // Somebody who has just started their engine should not wait
             // out a backoff that grew while it was down.
@@ -751,7 +874,7 @@ fn screen(app: *const App, ui: *Ui) void {
     // shape: they take the window's height, which is the scarcest
     // thing a map has, and they take it whether anybody is using them
     // or not.
-    const body = if (app.rail_open)
+    const body = if (app.rail_open and app.rail_fits and app.page().browsing())
         ui.split(.rail_at).set(.height, .grow).mount(.{
             app.rail(ui),
             app.stage(ui),
@@ -764,7 +887,23 @@ fn screen(app: *const App, ui: *Ui) void {
 
     _ = root.mount(.{
         app.header(ui),
-        body,
+        // The nav sits beside the body rather than above it: a row
+        // of ten screens across the top is a row that wraps, and
+        // down the side each one has room for its count.
+        // A split, not a row. A row sized the split inside it to fit,
+        // which for a split is nothing: the rail's contents were laid
+        // out 0 px wide and drawn over the stage. A split divides a
+        // width it has been given, and nesting is how three panes are
+        // built.
+        ui.split(.nav_at)
+            .set(.height, .grow)
+            .set(.label, "The screens, and the screen")
+            .set(.min_a, min_nav)
+            .set(.min_b, min_rail + min_left)
+            .mount(.{
+            app.nav(ui),
+            body,
+        }),
         app.statusBar(ui),
         app.commandPalette(ui),
     });
@@ -820,6 +959,245 @@ fn header(app: *const App, ui: *Ui) Ui.Of(.row) {
             if (app.panel_open) "Hide the details" else "Show the details",
         ).set(.variant, .flat).on(.click, .show_panel),
     });
+}
+
+/// The Overview: is anything wrong right now (#50).
+///
+/// The first question somebody has about their machine, and the one
+/// melocal used to answer last. The counts are buttons rather than
+/// dead text, because a number somebody cannot click is a number
+/// they then have to go and find the page for.
+fn overviewPage(app: *const App, ui: *Ui, area: Ui.Of(.column)) Ui.Of(.column) {
+    const c = app.counts;
+    return area.set(.padding, .all(.lg)).set(.gap, .md).mount(.{
+        ui.label("Overview").set(.role, .heading),
+        // Wrapped: four tiles need about 440 px and the stage is
+        // narrower than that on a small window once the nav and the
+        // rail have taken theirs. Unwrapped they were drawn off the
+        // right edge.
+        ui.row().set(.gap, .md).set(.wrap, true).mount(.{
+            tile(ui, "Containers", c.containers, .go_containers),
+            tile(ui, "Images", c.images, .go_images),
+            tile(ui, "Volumes", c.volumes, .go_volumes),
+            tile(ui, "Networks", c.networks, .go_networks),
+        }),
+        ui.row().set(.gap, .md).set(.height, .grow).mount(.{
+            // What is wrong, first and biggest: the whole reason
+            // this page exists.
+            ui.panel("Needs attention")
+                .set(.width, .grow)
+                .set(.height, .grow)
+                .set(.padding, .all(.md))
+                .set(.gap, .sm)
+                .set(.style, .{
+                    .background = .{ .solid = app.panel_fill },
+                    .border = .{ .paint = .{ .solid = app.panel_line } },
+                })
+                .mount(.{
+                ui.label(app.troubleNote(ui)).set(.role, .caption),
+                ui.list(app.trouble.items.len, .trouble_pick, troubleRow)
+                    .set(.label, "What needs attention")
+                    .set(.height, .grow),
+            }),
+            ui.panel("Containers by state")
+                .set(.width, .fixed(320))
+                .set(.height, .grow)
+                .set(.padding, .all(.md))
+                .set(.gap, .sm)
+                .set(.style, .{
+                    .background = .{ .solid = app.panel_fill },
+                    .border = .{ .paint = .{ .solid = app.panel_line } },
+                })
+                .mount(.{
+                ui.custom(app.mutable(), drawStates)
+                    .set(.width, .grow)
+                    .set(.height, .grow),
+            }),
+        }),
+    });
+}
+
+/// Containers split by state, as a donut (#48).
+///
+/// Counted from the snapshot rather than from `counts`, because
+/// `counts` knows how many are running and not what the rest are
+/// doing, and "not running" covers a clean stop and a crash.
+fn drawStates(app: *App, f: *zui.Ui.Frame, rect: zui.DrawList.Rect) !void {
+    const g = app.snapshot() orelse return;
+
+    var running: f64 = 0;
+    var stopped: f64 = 0;
+    var bad: f64 = 0;
+    for (g.nodes.items) |node| {
+        if (!std.mem.eql(u8, node.kind, "container")) continue;
+        if (node.status.isBad()) bad += 1 else if (node.status == .ok) running += 1 else stopped += 1;
+    }
+
+    // The chart's own colours, not the map's. On the map a healthy
+    // thing is deliberately quiet, so `ok` and `stopped` are both the
+    // muted text colour and only the failures stand out. That is
+    // right for a map and wrong for a chart: three slices, two of
+    // them the same colour, is a chart that cannot be read. All three
+    // still come from the theme, so a high-contrast one is honoured.
+    const parts: []const chart_part.Slice = &.{
+        .{ .label = "running", .value = running, .color = f.theme.colors.accent },
+        .{ .label = "stopped", .value = stopped, .color = f.theme.colors.text_muted },
+        .{ .label = "needs a look", .value = bad, .color = f.theme.colors.invalid },
+    };
+
+    // Capped, and the legend under it. Grown to the panel it was a
+    // ring the height of the window, which is a lot of ink for three
+    // numbers and still did not say which colour was which.
+    const line_h = zui.widgets.controlHeight(f);
+    const legend_h = line_h * @as(f32, @floatFromInt(parts.len));
+    const size = @min(@min(rect.w, rect.h - legend_h), 220 * f.scale);
+    if (size <= 0) return;
+
+    chart_part.donut(f, .{
+        .x = rect.x + (rect.w - size) / 2,
+        .y = rect.y,
+        .w = size,
+        .h = size,
+    }, parts);
+
+    // Name and number against each colour. A ring alone is a picture
+    // of proportions nobody can put a figure on, and a reader who
+    // cannot tell the colours apart gets nothing from it at all.
+    var y = rect.y + size + line_h / 2;
+    for (parts) |part| {
+        const dot = line_h * 0.34;
+        f.draw(.{ .rect = .{
+            .bounds = .{ .x = rect.x, .y = y + (line_h - dot) / 2, .w = dot, .h = dot },
+            .color = part.color,
+            .radius = .all(dot / 2),
+        } }) catch return;
+        var buf: [64]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, "{d} {s}", .{ @as(usize, @intFromFloat(part.value)), part.label }) catch part.label;
+        try zui.widgets.labelDraw(f, .{
+            .x = rect.x + dot * 2,
+            .y = y,
+            .w = rect.w - dot * 2,
+            .h = line_h,
+        }, text, .{ .role = .caption });
+        y += line_h;
+    }
+}
+
+/// One count, as a button that opens its page.
+///
+/// One line, because a zui button measures its text as one line
+/// whatever is in it: the big-number tile the design draws came out
+/// 280 px wide and was drawn off the edge of the window.
+///
+/// ponytail: a real tile needs a panel that takes a click, which zui
+/// has no widget for. The navigation is what these are for, and a
+/// button does that; the answer to "is anything wrong" is the list
+/// beside them, which is the right way round.
+fn tile(ui: *Ui, what: []const u8, n: usize, go: Msg) Ui.Node {
+    return ui.button(ui.fmt("{s} {d}", .{ what, n }))
+        .set(.width, .grow)
+        .set(.tooltip, ui.fmt("Open {s}", .{what}))
+        .on(.click, go)
+        .node();
+}
+
+/// How many things need attention, said in words.
+fn troubleNote(app: *const App, ui: *Ui) []const u8 {
+    if (app.trouble.items.len == 0) return "Nothing is failed or stopped unexpectedly.";
+    return ui.fmt("{d} need a look, newest first", .{app.trouble.items.len});
+}
+
+/// One row of what needs attention: what it is, and what the engine
+/// said about it.
+///
+/// The engine's own reason rather than a word melocal chose, because
+/// "Exited (137)" is the thing somebody can search for and "failed"
+/// is not.
+fn troubleRow(app: *const App, ui: *Ui, index: usize) Ui.Node {
+    const g = app.snapshot() orelse return ui.label("").node();
+    if (index >= app.trouble.items.len) return ui.label("").node();
+    const at = app.trouble.items[index];
+    if (at >= g.nodes.items.len) return ui.label("").node();
+    const node = g.nodes.items[at];
+    const why = node.reason orelse status_part.look(node.status).word;
+    return ui.label(ui.fmt("{s} · {s}", .{ node.name, why })).node();
+}
+
+/// A page that is drawn in the design but not yet built.
+///
+/// It says what it will hold. The alternative is an empty chart,
+/// which reads as a measured zero to anybody who glances at it, and
+/// "nothing here" is a worse lie than "not built".
+fn soon(ui: *Ui, area: Ui.Of(.column), title: []const u8, what: []const u8) Ui.Of(.column) {
+    return area.set(.padding, .all(.lg)).set(.gap, .sm).mount(.{
+        ui.label(title).set(.role, .heading),
+        ui.label(what).set(.role, .caption),
+    });
+}
+
+/// What the table is a table of, which is the page's own name.
+fn tableLabel(app: *const App) []const u8 {
+    return switch (app.page()) {
+        .containers => "Containers on this machine",
+        .images => "Images on this machine",
+        .volumes => "Volumes on this machine",
+        .networks => "Networks on this machine",
+        else => "Everything on this machine",
+    };
+}
+
+/// Which screen is open.
+pub fn page(app: *const App) Page {
+    return @fromBackingInt(@intCast(@min(app.nav_pick, Page.count - 1)));
+}
+
+/// The nav down the far left: one row per screen, with its count.
+///
+/// A list rather than ten buttons, because a list already has the
+/// arrow keys, the accessible name and the picked row, and ten
+/// buttons would each need a message of their own.
+///
+/// The count sits on the row rather than in the header, so the
+/// number is in front of somebody wherever in the app they are. That
+/// was the header's job and the header could only hold one line of
+/// them.
+fn nav(app: *const App, ui: *Ui) Ui.Of(.panel) {
+    return ui.panel("")
+        .set(.height, .grow)
+        .set(.padding, .{ .top = .sm, .bottom = .sm, .left = .xs, .right = .xs })
+        .set(.style, .{
+            .background = .{ .solid = app.panel_fill },
+            .border = .{ .sides = .{ 0, 1, 0, 0 }, .paint = .{ .solid = app.panel_line } },
+        })
+        .mount(.{
+        ui.list(Page.count, .nav_pick, navRow)
+            .set(.label, "Screens")
+            .set(.height, .grow),
+    });
+}
+
+/// One row of the nav: its icon, its name, and how many there are.
+fn navRow(app: *const App, ui: *Ui, index: usize) Ui.Node {
+    if (index >= Page.count) return ui.label("").node();
+    const p: Page = @fromBackingInt(@intCast(index));
+    const c = app.counts;
+
+    // Only the four pages that are a list of one kind carry a
+    // number. A count beside "Settings" would be a number with
+    // nothing to count.
+    const tail: []const u8 = switch (p) {
+        .containers => ui.fmt("{d}", .{c.containers}),
+        .images => ui.fmt("{d}", .{c.images}),
+        .volumes => ui.fmt("{d}", .{c.volumes}),
+        .networks => ui.fmt("{d}", .{c.networks}),
+        else => "",
+    };
+
+    return ui.row().set(.gap, .sm).set(.cross_align, .center).mount(.{
+        ui.icon(p.icon()),
+        ui.label(p.name()).set(.width, .grow),
+        ui.label(tail).set(.role, .caption),
+    }).node();
 }
 
 /// The rail of controls down the left.
@@ -921,7 +1299,7 @@ fn stage(app: *const App, ui: *Ui) Ui.Of(.split) {
     // Two mounts, because zui has no conditional child and the panel
     // is either there or it is not. When it is not, the second side
     // is an empty column the split gives no room to.
-    if (app.panel_open and app.panel_fits) {
+    if (app.panel_open and app.panel_fits and app.page().browsing()) {
         return ui.split(.split_at).set(.height, .grow).mount(.{
             app.view_area(ui),
             links.panel(app, ui),
@@ -943,8 +1321,24 @@ fn view_area(app: *const App, ui: *Ui) Ui.Of(.column) {
         });
     }
 
+    switch (app.page()) {
+        .overview => return app.overviewPage(ui, area),
+        // Built, but not yet: each says what it will hold rather
+        // than drawing an empty frame, because an empty chart reads
+        // as a measured zero.
+        .insights => return soon(ui, area, "Insights", "Charts you aim yourself: plot this by that, as a donut or over time. #55."),
+        .gpu => return soon(ui, area, "GPU", "Which containers ask for a card, and who is really holding it. #50, #51."),
+        .logs => return soon(ui, area, "Logs", "Several containers tailed at once, interleaved by time. #54."),
+        .settings => return soon(ui, area, "Settings", "Engines, how hard melocal leans on them, and what it may do. #56."),
+        // The rest are the map and the table, which the rest of this
+        // function already draws.
+        .map, .containers, .images, .volumes, .networks => {},
+    }
+
     // Two mounts again: a table and a canvas are different widgets.
-    if (app.show_table) {
+    // Every page but the map is a list, and the map falls back to
+    // one when there is too much to draw.
+    if (app.show_table or app.page() != .map) {
         return area.set(.padding, .all(.lg)).mount(.{
             ui.label(app.tableNote()).set(.role, .caption),
             ui.table(
@@ -953,7 +1347,7 @@ fn view_area(app: *const App, ui: *Ui) Ui.Of(.column) {
                 .table_selection,
                 .table_sort,
                 tableCell,
-            ).set(.label, "Everything on this machine").set(.height, .grow).set(.width, .grow),
+            ).set(.label, app.tableLabel()).set(.height, .grow).set(.width, .grow),
         });
     }
 
@@ -1109,6 +1503,15 @@ pub fn build(app: *App, f: *zui.Ui.Frame) !void {
         app.keepSelectionThrough(relayoutOnly);
     }
 
+    // A page opened. The four that are a list of one kind say so in
+    // the search box rather than filtering behind it: somebody who
+    // opens Volumes and sees "kind:volume" in the box can edit it,
+    // and can see why they are not being shown their containers.
+    if (app.nav_pick != app.nav_shown) {
+        app.nav_shown = app.nav_pick;
+        app.openedPage();
+    }
+
     // Double clicking a node drills into it, double clicking the
     // ground comes back out.
     //
@@ -1145,6 +1548,11 @@ pub fn build(app: *App, f: *zui.Ui.Frame) !void {
     app.refreshRows();
     app.syncSelection();
     app.refreshSides();
+    // Every frame, unguarded: it is one pass over the nodes with no
+    // allocation after the first, and guarding it on the snapshot's
+    // seq would go stale the moment an event patched a status in
+    // place without a relist.
+    app.refreshTrouble();
     // The table has to exist before the screen is built, because the
     // palette's rows point at it.
     app.buildCommands();
@@ -1543,6 +1951,49 @@ fn syncSelection(app: *App) void {
     app.table_shown = app.table_selection.at;
 }
 
+/// Which things need a look, newest first.
+///
+/// Everything the engine calls bad, plus what is stopped with a
+/// reason other than somebody stopping it. A container somebody
+/// stopped on purpose is not a problem, and a list that says it is
+/// is a list people learn to ignore.
+fn refreshTrouble(app: *App) void {
+    const g = app.snapshot() orelse return;
+    app.trouble.clearRetainingCapacity();
+    for (g.nodes.items, 0..) |node, i| {
+        if (!node.status.isBad()) continue;
+        app.trouble.append(app.gpa, i) catch return;
+    }
+    if (app.trouble_pick >= app.trouble.items.len) app.trouble_pick = 0;
+}
+
+/// Sets the search box to what the page that just opened is a list
+/// of, so the narrowing is visible and editable rather than hidden.
+///
+/// A page that is not a list of one kind clears whatever a kind page
+/// left behind, but only that: a query somebody typed themselves is
+/// theirs, and quietly wiping it would be the app arguing with them.
+fn openedPage(app: *App) void {
+    const text = app.filter_query.items;
+    // Exactly what a kind page writes and nothing else: one term,
+    // beginning with `kind:`. Anything with a space in it has more
+    // in it than this function put there.
+    const ours = std.mem.startsWith(u8, text, "kind:") and
+        std.mem.indexOfScalar(u8, text, ' ') == null;
+
+    if (app.page().kind()) |kind| {
+        app.filter_query.clearRetainingCapacity();
+        app.filter_query.appendSlice(app.gpa, "kind:") catch return;
+        app.filter_query.appendSlice(app.gpa, kind) catch return;
+    } else if (ours) {
+        app.filter_query.clearRetainingCapacity();
+    } else {
+        // Somebody's own query, on a page that narrows nothing.
+        return;
+    }
+    app.refreshFilter();
+}
+
 /// Points the map and both lists at one row.
 fn selectRow(app: *App, at: usize, p: *const canvas_part.Placement) void {
     const node = app.table_rows.items.items[at].node;
@@ -1634,6 +2085,11 @@ pub const focus_choices: []const []const u8 = &.{ "Everything", "What it touches
 
 /// What the filter is doing, in words.
 pub fn filterText(app: *const App, ui: *Ui) []const u8 {
+    // Nothing on a page the filter does not reach. The query is
+    // still there and comes back with the map, but saying "46 of 421
+    // shown" under a page showing neither is a sentence about a
+    // screen somebody is not looking at.
+    if (!app.page().browsing()) return "";
     const q = filter_part.parse(app.filter_query.items);
     var buf: [filter_part.max_query + 96]u8 = undefined;
     return ui.fmt("{s}", .{filter_part.describe(&buf, &app.filter_mask, &q)});
@@ -1730,6 +2186,10 @@ pub const min_left = 264;
 ///
 /// Narrower and it cannot hold a dropdown's label; wider and it is
 /// taking room from the thing it is a rail for.
+/// The nav's bounds in pixels: wide enough for "Containers" and its
+/// count, narrow enough that it is never the widest thing on screen.
+pub const min_nav = 168;
+pub const max_nav = 216;
 pub const min_rail = 252;
 /// As far as a divider may be pushed: far enough to be shut, not so
 /// far that the divider itself is off the window.
@@ -1748,22 +2208,45 @@ fn clampSplit(app: *App, f: *zui.Ui.Frame) void {
     const width = f.width / f.scale;
     if (width <= 0) return;
 
-    // The rail first: it takes from the whole window, and what is
-    // left is what the map and the panel divide between them.
+    // Three dividers, nested, so each is clamped against what the one
+    // outside it left rather than against the whole window. The nav
+    // took its share of the window; the rail takes its share of the
+    // rest; the panel takes its share of what the rail left. Clamping
+    // all three against the window was the bug that put the table's
+    // last two columns off the edge: the stage thought it had 418 px
+    // and had 250.
     //
-    // The bounds are checked against each other before they are used.
-    // On a window narrower than about 500 px the rail's minimum is
-    // more than half of it, so the low bound passes the high one and
+    // Every bound is checked against its partner before it is used.
+    // On a narrow window a minimum can be more than the share it is
+    // being clamped into, so the low bound passes the high one and
     // `std.math.clamp` asserts: a crash on resize, which is exactly
     // what a minimum was supposed to prevent.
-    const rail_low = min_rail / width;
-    const rail_high = @min(max_rail / width, 0.5);
+    const nav_low = min_nav / width;
+    const nav_high = @min(max_nav / width, 0.4);
+    app.nav_at = if (nav_low > nav_high) nav_high else std.math.clamp(app.nav_at, nav_low, nav_high);
+
+    // What the nav left. The rail's fraction is of this, not of the
+    // window, because the rail is the inner split's first pane.
+    const body_w = width * (1 - app.nav_at);
+    if (body_w <= 0) return;
+
+    // Nav, rail and stage all at their minimum is more than some
+    // windows have. The rail stands down first.
+    app.rail_fits = body_w - min_rail >= min_left;
+    if (!app.rail_fits) {
+        app.split_at = shut;
+        app.panel_fits = false;
+        return;
+    }
+
+    const rail_low = min_rail / body_w;
+    const rail_high = @min(max_rail / body_w, 0.5);
     app.rail_at = if (rail_low > rail_high)
         rail_high
     else
         std.math.clamp(app.rail_at, rail_low, rail_high);
 
-    const stage_w = width * (1 - app.rail_at);
+    const stage_w = body_w * (1 - app.rail_at);
     if (stage_w <= min_left + min_right) {
         // Not 1: a split at its far end puts the divider on the
         // window's edge, and a divider has a width of its own, so the

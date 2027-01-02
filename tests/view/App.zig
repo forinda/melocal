@@ -16,6 +16,7 @@ const graph_docker = melocal.graph.docker;
 const subject = melocal.view.App;
 
 const init = subject.init;
+const Page = subject.Page;
 
 const build = subject.build;
 
@@ -340,6 +341,11 @@ test "the shell has a canvas, a panel that can be hidden, and a status bar" {
     var app = init(gpa, testing.io, &env);
     defer app.deinit();
 
+    // The map: the links panel is the map's and the table's
+    // furniture, and melocal opens on the overview, where it would
+    // have nothing to say.
+    app.nav_pick = @intFromEnum(Page.map);
+
     try ui.run(testing.io, &w, &app, build);
 
     // The divider between the canvas and the panel is a real window
@@ -408,7 +414,9 @@ test "the command palette lists the commands and is announced" {
     // through. zui's palette follows the ARIA combobox pattern; what
     // reaches the tree is the field and the listbox it commands.
     _ = try zui.testing.Finder.of(&ui).one(.{ .role = .text_input });
-    _ = try zui.testing.Finder.of(&ui).one(.{ .role = .list });
+    // By name, not just by role: the nav rail is a list too, so
+    // asking for the only list in the window would find two.
+    _ = try zui.testing.Finder.of(&ui).one(.{ .role = .list, .label = "Command palette" });
 
     var audit = try zui.testing.audit(gpa, .fromUi(&ui, w.bitmap()));
     defer audit.deinit();
@@ -681,6 +689,11 @@ test "the window is drawn and accessible on a HiDPI screen too" {
     var app = init(gpa, testing.io, &env);
     defer app.deinit();
 
+    // The map, not the screen melocal opens on: the overview answers
+    // "is anything wrong", which is the first question, and the map
+    // answers "what is this attached to", which is the third.
+    app.nav_pick = @intFromEnum(Page.map);
+
     try ui.run(testing.io, &w, &app, build);
 
     var audit = try zui.testing.audit(gpa, .fromUi(&ui, w.bitmap()));
@@ -709,6 +722,11 @@ test "the map is given a rect to draw in" {
     var app = init(gpa, testing.io, &env);
     defer app.deinit();
 
+    // The map, not the screen melocal opens on: the overview answers
+    // "is anything wrong", which is the first question, and the map
+    // answers "what is this attached to", which is the third.
+    app.nav_pick = @intFromEnum(Page.map);
+
     try ui.run(testing.io, &w, &app, build);
 
     // Found by name, and wide as well as tall: this began as a canvas
@@ -733,6 +751,10 @@ test "the map is a list of nodes to a screen reader, not a picture" {
 
     var app = init(gpa, testing.io, &env);
     defer app.deinit();
+
+    // The map, not the screen melocal opens on: the overview is
+    // where it starts now, and this test is about the map.
+    app.nav_pick = @intFromEnum(Page.map);
     if (!app.engine.up) return error.SkipZigTest;
 
     try ui.run(testing.io, &w, &app, build);
@@ -784,6 +806,10 @@ test "a bad node says why on the map, not only in the panel" {
 
     var app = init(gpa, testing.io, &env);
     defer app.deinit();
+
+    // The map, not the screen melocal opens on: the overview is
+    // where it starts now, and this test is about the map.
+    app.nav_pick = @intFromEnum(Page.map);
 
     // A map of one failed container, built by hand so the test does not
     // need a broken container on the real machine.
@@ -892,6 +918,9 @@ test "the table is a grid with titled columns and a row for every node" {
     defer env.deinit();
     var app = try withMachine(gpa, &env, 12);
     defer app.deinit();
+    // The map's own fallback to a table, which is what these tests
+    // are about: melocal opens on the overview, which is neither.
+    app.nav_pick = @intFromEnum(Page.map);
     app.show_table = true;
     app.view_chosen = true;
 
@@ -927,6 +956,9 @@ test "a row and a box on the map are the same node" {
     defer env.deinit();
     var app = try withMachine(gpa, &env, 9);
     defer app.deinit();
+    // The map's own fallback to a table, which is what these tests
+    // are about: melocal opens on the overview, which is neither.
+    app.nav_pick = @intFromEnum(Page.map);
     app.show_table = true;
     app.view_chosen = true;
 
@@ -960,6 +992,10 @@ test "a machine too big for the map opens the table, and says why" {
     var app = try withMachine(gpa, &env, melocal.view.table.too_many_to_draw + 1);
     defer app.deinit();
 
+    // The map, because the note this checks for is the map's own
+    // explanation of why it gave way to a table.
+    app.nav_pick = @intFromEnum(Page.map);
+
     try ui.run(testing.io, &w, &app, build);
 
     try testing.expect(app.show_table);
@@ -986,6 +1022,10 @@ test "a machine the map can hold opens the map" {
     defer env.deinit();
     var app = try withMachine(gpa, &env, 20);
     defer app.deinit();
+
+    // The map, not the screen melocal opens on: the overview is
+    // where it starts now, and this test is about the map.
+    app.nav_pick = @intFromEnum(Page.map);
 
     try ui.run(testing.io, &w, &app, build);
     try testing.expect(!app.show_table);
@@ -1113,8 +1153,9 @@ test "nothing is drawn outside the window" {
             // A pixel of slack: rounding at fractional scales puts an
             // edge a hair past the window and that is not a bug.
             if (n.bounds.x + n.bounds.w > right + 1) {
-                std.debug.print("at {d}x{d} scale {d}: {s} \"{s}\" ends at {d:.0}, past {d:.0}\n", .{
-                    size.w,                  size.h, size.scale, @tagName(n.role), n.label,
+                std.debug.print("at {d}x{d} scale {d}: {s} \"{s}\" x={d:.0} w={d:.0} ends at {d:.0}, past {d:.0}\n", .{
+                    size.w,        size.h,        size.scale, @tagName(n.role), n.label,
+                    n.bounds.x,    n.bounds.w,
                     n.bounds.x + n.bounds.w, right,
                 });
                 return error.DrawnOutsideTheWindow;
@@ -1134,6 +1175,9 @@ test "the table's columns fit the space the table is given" {
     defer env.deinit();
     var app = try withMachine(gpa, &env, 30);
     defer app.deinit();
+    // The map's own fallback to a table, which is what these tests
+    // are about: melocal opens on the overview, which is neither.
+    app.nav_pick = @intFromEnum(Page.map);
     app.show_table = true;
     app.view_chosen = true;
 
@@ -1297,15 +1341,21 @@ test "the wheel pans the map and Ctrl with the wheel zooms it" {
     defer env.deinit();
     var app = try withMachine(gpa, &env, 12);
     defer app.deinit();
+    // The map: melocal opens on the overview, and a wheel over the
+    // overview is not what this is about.
+    app.nav_pick = @intFromEnum(Page.map);
     app.view_chosen = true;
 
     try ui.run(testing.io, &w, &app, build);
     const framed_zoom = app.view.zoom;
     const framed_pan = app.view.pan;
 
-    // Over the middle of the map, which is the middle of the window
-    // less the rail and the panel; anywhere inside it will do.
-    ui.pointer = .{ .x = 420, .y = 300 };
+    // The middle of the map, asked of the map rather than worked out
+    // from the window: a fixed 420 was inside the map until the nav
+    // rail arrived and pushed everything right, and then the wheel
+    // was landing on the rail with nothing to say why.
+    const over = try zui.testing.Finder.of(&ui).one(.{ .label = "The map" });
+    ui.pointer = .{ .x = over.bounds.x + over.bounds.w / 2, .y = over.bounds.y + over.bounds.h / 2 };
     ui.addEvent(.{ .scroll = .{ .x = 0, .y = 120, .steps_y = 3, .source = .wheel } });
     try ui.run(testing.io, &w, &app, build);
 
@@ -1336,12 +1386,17 @@ test "Shift and the wheel sends the map sideways" {
     defer env.deinit();
     var app = try withMachine(gpa, &env, 12);
     defer app.deinit();
+    // The map: melocal opens on the overview, and a wheel over the
+    // overview is not what this is about.
+    app.nav_pick = @intFromEnum(Page.map);
     app.view_chosen = true;
 
     try ui.run(testing.io, &w, &app, build);
     const at = app.view.pan;
 
-    ui.pointer = .{ .x = 420, .y = 300 };
+    // Asked of the map, not a fixed point: see the test above.
+    const over = try zui.testing.Finder.of(&ui).one(.{ .label = "The map" });
+    ui.pointer = .{ .x = over.bounds.x + over.bounds.w / 2, .y = over.bounds.y + over.bounds.h / 2 };
     ui.addEvent(.{ .scroll = .{ .x = 0, .y = 120, .steps_y = 3, .source = .wheel, .mods = .{ .shift = true } } });
     try ui.run(testing.io, &w, &app, build);
 
