@@ -153,6 +153,14 @@ pub const Mask = struct {
         m.* = .{};
     }
 
+    /// A copy with a bit set of its own, so one can be narrowed while
+    /// the other stays as the filter left it.
+    pub fn clone(m: *const Mask, gpa: std.mem.Allocator) !Mask {
+        var out = m.*;
+        out.bits = try m.bits.clone(gpa);
+        return out;
+    }
+
     /// Whether node `i` is to be shown normally. Always true when
     /// nothing is being filtered.
     pub fn holds(m: *const Mask, i: usize) bool {

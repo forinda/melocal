@@ -209,3 +209,37 @@ test "an empty machine has an empty table rather than no table" {
     defer rows.deinit(gpa);
     try testing.expectEqual(@as(usize, 0), rows.items.items.len);
 }
+
+test "narrowing the map rebuilds the rows, though the query never changed" {
+    const gpa = testing.allocator;
+    var g: Graph = .init(gpa);
+    defer g.deinit();
+    try aMachine(&g);
+
+    const q = filter_part.parse("kind:container");
+    var mask = try filter_part.apply(gpa, &g, &q, false, null);
+    defer mask.deinit(gpa);
+    try testing.expect(mask.filtering);
+    const all = mask.shown;
+    try testing.expectEqual(@as(usize, 3), all);
+
+    var rows = try subject.build(gpa, &g, null, &mask);
+    defer rows.deinit(gpa);
+    try testing.expectEqual(all, rows.items.items.len);
+
+    // What narrowing to a selection does: the same query, one node
+    // fewer. Nothing the old staleness check looked at has changed,
+    // so without this the rows are taken for fresh and go on naming
+    // what the last selection touched.
+    for (0..g.nodes.items.len) |i| {
+        if (!mask.bits.isSet(i)) continue;
+        mask.bits.unset(i);
+        break;
+    }
+    mask.shown = all - 1;
+
+    try testing.expect(!subject.current(&rows, &g, null, &mask));
+    var after = try subject.build(gpa, &g, null, &mask);
+    defer after.deinit(gpa);
+    try testing.expectEqual(all - 1, after.items.items.len);
+}

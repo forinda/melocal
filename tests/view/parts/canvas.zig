@@ -692,3 +692,29 @@ test "asking to fold a group copies its name rather than borrowing it" {
     v.askToggle(huge);
     try testing.expectEqual(@as(?[]const u8, null), v.toggle);
 }
+
+test "framing one node puts it in the middle, zoomed in but not absurdly" {
+    var v: subject.View = .{};
+    const rect: Rect = .{ .x = 0, .y = 0, .w = 800, .h = 600 };
+    const box: subject.Box = .{ .node = 0, .x = 1000, .y = 2000, .w = 40, .h = 24 };
+
+    v.frame(box, rect, 1);
+
+    // Its middle at the view's middle.
+    const on_screen = subject.toScreen(&v, rect, 1, box);
+    try testing.expectApproxEqAbs(400, on_screen.x + on_screen.w / 2, 0.5);
+    try testing.expectApproxEqAbs(300, on_screen.y + on_screen.h / 2, 0.5);
+
+    // A 40x24 node would need twelve times the zoom to fill an 800x600
+    // window. Nothing is so important that it should be shown at
+    // twelve times its size.
+    try testing.expect(v.zoom <= 1.6);
+    try testing.expect(v.framed);
+}
+
+test "framing a node with no size leaves the view where it was" {
+    var v: subject.View = .{ .zoom = 2, .pan = .{ 7, 9 } };
+    v.frame(.{ .node = 0, .x = 0, .y = 0, .w = 0, .h = 0 }, .{ .x = 0, .y = 0, .w = 800, .h = 600 }, 1);
+    try testing.expectEqual(@as(f32, 2), v.zoom);
+    try testing.expectEqual(@as(f32, 7), v.pan[0]);
+}

@@ -1284,3 +1284,69 @@ test "no two pieces of text are drawn on top of each other" {
         }
     }
 }
+
+test "the wheel pans the map and Ctrl with the wheel zooms it" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+
+    var w: zui.headless.Window = try .open(gpa, 800, 600, 1);
+    defer w.close();
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var app = try withMachine(gpa, &env, 12);
+    defer app.deinit();
+    app.view_chosen = true;
+
+    try ui.run(testing.io, &w, &app, build);
+    const framed_zoom = app.view.zoom;
+    const framed_pan = app.view.pan;
+
+    // Over the middle of the map, which is the middle of the window
+    // less the rail and the panel; anywhere inside it will do.
+    ui.pointer = .{ .x = 420, .y = 300 };
+    ui.addEvent(.{ .scroll = .{ .x = 0, .y = 120, .steps_y = 3, .source = .wheel } });
+    try ui.run(testing.io, &w, &app, build);
+
+    // A bare wheel moves the map and leaves the zoom alone. This is
+    // the thing every canvas does and melocal did not: a nudge of the
+    // wheel to see a little further down used to make the whole map
+    // leap at you.
+    try testing.expectEqual(framed_zoom, app.view.zoom);
+    try testing.expect(app.view.pan[1] != framed_pan[1]);
+
+    const panned = app.view.pan;
+    ui.addEvent(.{ .scroll = .{ .x = 0, .y = -120, .steps_y = -3, .source = .wheel, .mods = .{ .ctrl = true } } });
+    try ui.run(testing.io, &w, &app, build);
+
+    try testing.expect(app.view.zoom > framed_zoom);
+    _ = panned;
+}
+
+test "Shift and the wheel sends the map sideways" {
+    const gpa = testing.allocator;
+    var ui = zui.Ui.init(gpa);
+    defer ui.deinit();
+
+    var w: zui.headless.Window = try .open(gpa, 800, 600, 1);
+    defer w.close();
+
+    var env: std.process.Environ.Map = .init(gpa);
+    defer env.deinit();
+    var app = try withMachine(gpa, &env, 12);
+    defer app.deinit();
+    app.view_chosen = true;
+
+    try ui.run(testing.io, &w, &app, build);
+    const at = app.view.pan;
+
+    ui.pointer = .{ .x = 420, .y = 300 };
+    ui.addEvent(.{ .scroll = .{ .x = 0, .y = 120, .steps_y = 3, .source = .wheel, .mods = .{ .shift = true } } });
+    try ui.run(testing.io, &w, &app, build);
+
+    // One wheel, two directions: how a mouse without a sideways
+    // wheel reaches the right-hand side of a wide map.
+    try testing.expect(app.view.pan[0] != at[0]);
+    try testing.expectEqual(at[1], app.view.pan[1]);
+}

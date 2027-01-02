@@ -95,6 +95,15 @@ pub const Rows = struct {
     /// rebuilds them and an unchanged one does not.
     filter: [filter_part.max_query]u8 = undefined,
     filter_len: usize = 0,
+    /// How many nodes the mask these rows were built from held.
+    ///
+    /// The query text is not enough to tell one mask from another.
+    /// Narrowing to what the selection touches changes which nodes
+    /// are shown without changing a character of the query, and
+    /// without this the rows are taken for fresh and never rebuilt:
+    /// the list goes on naming whatever the last selection touched.
+    shown: usize = 0,
+    narrowed: bool = false,
     items: std.ArrayList(Row) = .empty,
 
     pub fn deinit(r: *Rows, gpa: std.mem.Allocator) void {
@@ -108,6 +117,7 @@ pub const Rows = struct {
 pub fn current(rows: *const Rows, g: *const Graph, sort: ?zui.widgets.Sort, mask: *const filter_part.Mask) bool {
     if (rows.seq != g.seq) return false;
     if (!std.mem.eql(u8, rows.filter[0..rows.filter_len], mask.query[0..mask.query_len])) return false;
+    if (rows.shown != mask.shown or rows.narrowed != mask.filtering) return false;
     const a = rows.sort orelse return sort == null;
     const b = sort orelse return false;
     return a.column == b.column and a.descending == b.descending;
@@ -125,6 +135,8 @@ pub fn build(gpa: std.mem.Allocator, g: *const Graph, sort: ?zui.widgets.Sort, m
     var rows: Rows = .{ .seq = g.seq, .sort = sort };
     rows.filter_len = mask.query_len;
     @memcpy(rows.filter[0..rows.filter_len], mask.query[0..rows.filter_len]);
+    rows.shown = mask.shown;
+    rows.narrowed = mask.filtering;
     errdefer rows.deinit(gpa);
 
     for (g.nodes.items, 0..) |node, i| {

@@ -102,6 +102,16 @@ pub const View = struct {
     /// laying the map out again frees the placement this frame is still
     /// reading from. The move is committed when the pointer is let go.
     dragging: ?usize = null,
+    /// When and on what the last press landed, for spotting a double
+    /// click. zui's interaction reports a press, not a count of them.
+    last_press_ms: i64 = 0,
+    last_press_box: ?usize = null,
+    /// A box double clicked this frame, for the app to drill into, or
+    /// `drill_out` when the double click landed on empty space.
+    drill: ?usize = null,
+    drill_out: bool = false,
+    /// Zoom steps the buttons asked for, applied at the next paint.
+    zoom_by: f32 = 0,
     drag: [2]f32 = .{ 0, 0 },
     /// Set when a drag ended, for the app to lay the map out again at
     /// the start of the next frame.
@@ -156,6 +166,25 @@ pub const View = struct {
         // Centred: the graph's middle at the view's middle.
         v.pan[0] = w / 2 - (p.bounds.x + p.bounds.w / 2) * v.zoom;
         v.pan[1] = h / 2 - (p.bounds.y + p.bounds.h / 2) * v.zoom;
+        v.framed = true;
+    }
+
+    /// Frames one box, the way Figma's Shift+2 frames a selection.
+    ///
+    /// Zoomed in further than `fit` would, because the point of
+    /// asking for one thing is to see that one thing: capped so a
+    /// single small node does not fill the window at twenty times
+    /// its size.
+    pub fn frame(v: *View, box: Box, rect: Rect, scale: f32) void {
+        if (box.w <= 0 or box.h <= 0) return;
+        const w = rect.w / scale;
+        const h = rect.h / scale;
+        const margin = 80;
+        const fit_x = (w - 2 * margin) / box.w;
+        const fit_y = (h - 2 * margin) / box.h;
+        v.zoom = std.math.clamp(@min(@min(fit_x, fit_y), 1.6), min_zoom, max_zoom);
+        v.pan[0] = w / 2 - (box.x + box.w / 2) * v.zoom;
+        v.pan[1] = h / 2 - (box.y + box.h / 2) * v.zoom;
         v.framed = true;
     }
 
@@ -247,6 +276,10 @@ pub const glyph_floor = 12;
 pub const key_pan = 80;
 /// What one wheel notch does to the zoom.
 pub const zoom_step = 1.1;
+/// How far one wheel notch pans, in document pixels at zoom 1.
+pub const wheel_pan = 60;
+/// How close together two presses have to be to be a double click.
+pub const double_ms = 400;
 
 /// The node nearest `from` in a direction, or null.
 ///
@@ -615,6 +648,13 @@ fn input(
 
     // Framed once, so a map arrives in view instead of at a corner,
     // and again whenever a filter changes what there is to see.
+    // A zoom that the app's own widgets report has to be redrawn,
+    // or the percentage beside the zoom buttons keeps saying what
+    // the zoom was before the map framed itself. The app draws
+    // nothing while idle, so "next frame" can be minutes away.
+    const zoom_was = v.zoom;
+    defer if (v.zoom != zoom_was) f.redrawIn(0);
+
     if (!v.framed) {
         v.fit(p, rect, f.scale);
     } else if (v.refit) {
@@ -622,18 +662,48 @@ fn input(
         v.fitTo(p, shownBounds(app, g, p), rect, f.scale);
     }
 
-    // Zoom about the pointer: what is under it must stay under it, which
-    // is the difference between a canvas that feels attached to the
-    // pointer and one that does not.
+    // What the zoom buttons asked for, about the middle of the view:
+    // they have no pointer to zoom about.
+    if (v.zoom_by != 0) {
+        v.zoomAbout(
+            .{ rect.w / f.scale / 2, rect.h / f.scale / 2 },
+            std.math.pow(f32, zoom_step, v.zoom_by),
+        );
+        v.zoom_by = 0;
+    }
+
+    // The wheel pans; Ctrl and the wheel zooms.
+    //
+    // This is what every canvas does, from Figma and Miro to the
+    // service maps this one is modelled on, and zui's own scroll
+    // event carries the modifiers for exactly this reason. A wheel
+    // that zooms instead is the one thing that makes a canvas feel
+    // wrong immediately: somebody nudges the wheel to look a little
+    // further down and the whole map leaps at them.
+    //
+    // Shift sends the same wheel sideways, which is how a mouse with
+    // one wheel reaches the right-hand side of a wide map.
     for (try f.scrolled(id)) |e| {
-        if (f.pointer) |pt| {
-            const notches = if (e.steps_y != 0) e.steps_y else e.y / 50;
-            if (notches != 0) {
-                v.zoomAbout(.{
+        const notches = if (e.steps_y != 0) e.steps_y else e.y / 50;
+        if (e.mods.ctrl) {
+            if (f.pointer) |pt| {
+                // What is under the pointer stays under it, which is
+                // the difference between a canvas that feels attached
+                // to the pointer and one that does not.
+                if (notches != 0) v.zoomAbout(.{
                     (pt.x - rect.x) / f.scale,
                     (pt.y - rect.y) / f.scale,
                 }, std.math.pow(f32, zoom_step, -notches));
             }
+            continue;
+        }
+        const by_y = if (e.steps_y != 0) e.steps_y * wheel_pan else e.y;
+        const by_x = if (e.steps_x != 0) e.steps_x * wheel_pan else e.x;
+        if (e.mods.shift) {
+            v.pan[0] -= (by_y + by_x) / v.zoom;
+        } else {
+            v.pan[0] -= by_x / v.zoom;
+            v.pan[1] -= by_y / v.zoom;
         }
     }
 
@@ -643,7 +713,19 @@ fn input(
     // click can mean something about the group as a whole.
     if (i.pressed) {
         const at = toDoc(v, rect, f.scale, i.pressed_at);
-        if (p.hit(at[0], at[1])) |box| {
+        const hit = p.hit(at[0], at[1]);
+        // A second press on the same thing within `double_ms` is a
+        // double click: on a node it drills in, on empty space it
+        // comes back out. Every canvas tool uses that pair, and a
+        // drill that can only be reached through a dropdown is one
+        // nobody finds.
+        const quick = f.time_ms - v.last_press_ms < double_ms;
+        if (quick and std.meta.eql(hit, v.last_press_box)) {
+            if (hit) |box| v.drill = box else v.drill_out = true;
+        }
+        v.last_press_ms = f.time_ms;
+        v.last_press_box = hit;
+        if (hit) |box| {
             v.selected = box;
             // A press on a node moves that node. Panning from a node
             // as well would mean a map where nothing can be put where
@@ -762,7 +844,27 @@ fn input(
                     if (name) |it| v.askToggle(it);
                 }
             },
-            .f, .@"0" => v.fit(p, rect, f.scale),
+            // Figma's: Shift+1 frames everything, Shift+2 frames
+            // what is selected. The bare f and 0 stay, because they
+            // were here first and somebody may have learned them.
+            .f => v.fit(p, rect, f.scale),
+            .@"1" => if (mods.shift) v.fit(p, rect, f.scale),
+            .@"2" => if (mods.shift) {
+                if (v.selected) |sel| if (sel < p.boxes.items.len) {
+                    v.frame(p.boxes.items[sel], rect, f.scale);
+                };
+            },
+            .@"0" => v.fit(p, rect, f.scale),
+            // Ctrl with plus and minus, about the middle of the view:
+            // zooming without a pointer, which is what a keyboard has.
+            .equal, .kp_add => if (mods.ctrl) v.zoomAbout(
+                .{ rect.w / f.scale / 2, rect.h / f.scale / 2 },
+                zoom_step,
+            ),
+            .minus, .kp_subtract => if (mods.ctrl) v.zoomAbout(
+                .{ rect.w / f.scale / 2, rect.h / f.scale / 2 },
+                1.0 / zoom_step,
+            ),
             .home => {
                 v.fit(p, rect, f.scale);
                 if (p.boxes.items.len > 0) v.selected = 0;
@@ -914,8 +1016,24 @@ fn paint(
         const box_a = shifted(v, a, p.boxes.items[a]);
         const box_b = shifted(v, b, p.boxes.items[b]);
         const line = lineLook(g, edge, f);
+        // An edge of the selected node is drawn bold; every other
+        // edge thins to a hairline and fades back.
+        //
+        // This is how a service map answers "what is this attached
+        // to" without hiding the rest of the machine: the picture
+        // stays whole and one thread through it is picked out. It is
+        // the gentler half of the same idea as narrowing, and it is
+        // what "Everything" leaves somebody with when they have not
+        // narrowed at all.
+        const touches_pick = if (v.selected) |pick|
+            pick == a or pick == b
+        else
+            false;
+        const dulled = v.selected != null and !touches_pick;
+
         const hot = v.hovered_link == n;
-        const width = if (hot) line.width * 2 else line.width;
+        var width = if (hot) line.width * 2 else line.width;
+        if (touches_pick) width *= 2;
         // A link fades with the things it joins: a bright line between
         // two faded boxes reads as a link to somewhere that matters,
         // which is the opposite of what it means here.
@@ -926,7 +1044,7 @@ fn paint(
         const both_shown = app.filter_mask.holds(p.boxes.items[a].node) and
             app.filter_mask.holds(p.boxes.items[b].node);
         if (app.filter_mask.filtering and !both_shown) continue;
-        const line_color = line.color;
+        const line_color = if (dulled) dim(f, line.color, faded) else line.color;
 
         // Solid when the engine says so, dashed when melocal worked it
         // out. The difference has to be visible without reading the
@@ -1050,12 +1168,24 @@ fn paint(
             // What it is when nothing is wrong, and what is wrong when
             // something is: a reason belongs on the map, not only in
             // the panel, because the map is where somebody is looking.
+            // A number on every node, the way a service map puts an
+            // error rate on one.
+            //
+            // A node that says only what kind of thing it is gives a
+            // reader nothing to compare it against, and comparing is
+            // what a map is read for. The count of what a thing is
+            // attached to is the number melocal actually has: what it
+            // needs plus what needs it. Rates and latencies wait on
+            // the stats stream (#16).
+            //
+            // A reason beats a number, because something being wrong
+            // is the thing somebody came to find out.
             const under: []const u8 = if (box.stands_for > 1)
                 foldedLine(f, g, p, n, box)
             else if (node.status.isBad())
                 if (node.reason) |why| why else look.word
             else
-                node.kind;
+                kindAndLinks(f, g, p, n, node.kind);
             try zui.widgets.labelDraw(f, .{
                 .x = r.x + 6 * f.scale,
                 .y = r.y + r.h / 2,
@@ -1430,4 +1560,21 @@ fn iconFor(kind: []const u8) zui.Icon {
     if (eql(u8, kind, "port")) return lucide.plug;
     if (eql(u8, kind, "project") or eql(u8, kind, "compose_project")) return lucide.folder_git_2;
     return lucide.box;
+}
+
+/// A node's kind and how many things it is joined to.
+///
+/// Drawn into a buffer on the frame's arena, which lives until the
+/// frame ends, so the slice is still good when the label is drawn.
+fn kindAndLinks(
+    f: *zui.Ui.Frame,
+    g: *const Graph,
+    p: *const Placement,
+    box: usize,
+    kind: []const u8,
+) []const u8 {
+    const joined = linkCount(g, p, box);
+    if (joined == 0) return kind;
+    const buf = f.arena.alloc(u8, kind.len + 24) catch return kind;
+    return std.fmt.bufPrint(buf, "{s} · {d} linked", .{ kind, joined }) catch kind;
 }

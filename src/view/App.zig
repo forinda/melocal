@@ -175,6 +175,15 @@ view: canvas_part.View = .{},
 /// table can never disagree about what matches.
 filter_query: std.ArrayList(u8) = .empty,
 filter_mask: filter_part.Mask = .{},
+/// What the filter found, before the selection narrowed it.
+///
+/// The map draws the narrowed set; the rail's list and the table
+/// show this one. They have to differ. Narrowing is driven by what
+/// is selected, so a list of the narrowed set changes every time
+/// somebody picks in it: pick the fourth row, the map narrows, the
+/// list becomes five rows, the fourth row is now a different thing,
+/// and it narrows again. A list has to hold still to be picked from.
+list_mask: filter_part.Mask = .{},
 /// Nodes kept visible whatever the filter says, by layout key (#30).
 ///
 /// By layout key and not by id: an id changes every time a container
@@ -274,6 +283,9 @@ sides_of: ?usize = null,
 panel_fill: zui.Color = .hex(0x000000),
 panel_line: zui.Color = .hex(0x000000),
 
+/// Whether the rail's folded sections are open.
+views_open: bool = false,
+map_options_open: bool = false,
 /// Which row of the rail's list is picked.
 rail_pick: usize = 0,
 /// What that was last frame, so a move can be told from a repeat.
@@ -331,6 +343,9 @@ pub const Msg = enum {
     show_rail,
     show_panel,
     show_other_view,
+    zoom_in,
+    zoom_out,
+    zoom_fit,
 };
 
 /// Which engine or cluster the window is acting on, and the colour that
@@ -447,6 +462,7 @@ pub fn deinit(app: *App) void {
     while (pins.next()) |key| app.gpa.free(key.*);
     app.pinned.deinit(app.gpa);
     app.filter_mask.deinit(app.gpa);
+    app.list_mask.deinit(app.gpa);
     if (app.reach) |*r| r.deinit(app.gpa);
     app.filter_choices.deinit(app.gpa);
     if (app.stream) |*stream| stream.close();
@@ -702,6 +718,12 @@ pub fn update(app: *App, msg: Msg) void {
             app.show_table = !app.show_table;
             app.view_chosen = true;
         },
+        // Asked for here, done at the next paint: the canvas is the
+        // only place that knows how big its own rectangle is, and
+        // zooming about the middle needs that.
+        .zoom_in => app.view.zoom_by += 3,
+        .zoom_out => app.view.zoom_by -= 3,
+        .zoom_fit => app.view.framed = false,
         .retry_now => {
             // Somebody who has just started their engine should not wait
             // out a backoff that grew while it was down.
@@ -843,12 +865,6 @@ fn rail(app: *const App, ui: *Ui) Ui.Of(.panel) {
         // against WCAG 2.5.8's 24 x 24 minimum target.
         ui.segmented(&.{ "Everything", "Problems" }, .pick_problems).set(.width, .grow),
         ui.separator(),
-        ui.label("Show around the selection").set(.role, .caption).set(.weight, .bold),
-        ui.dropdown("Reach", focus_choices, .pick_focus).set(.width, .grow),
-        ui.separator(),
-        ui.label("Group by").set(.role, .caption).set(.weight, .bold),
-        ui.dropdown("Group by", group_choices, .pick_group).set(.width, .grow),
-        ui.separator(),
         // What is on the map, as a list, picked together with it.
         //
         // A map on its own makes somebody hunt: the names do not fit
@@ -859,25 +875,44 @@ fn rail(app: *const App, ui: *Ui) Ui.Of(.panel) {
         // locator to a service map.
         ui.label(app.shownNote(ui)).set(.role, .caption).set(.weight, .bold),
         ui.list(app.table_rows.items.items.len, .rail_pick, railRow)
-            .set(.label, "What is on the map")
+            .set(.label, "What the filter found")
             .set(.height, .grow),
         ui.separator(),
-        ui.label("Views").set(.role, .caption).set(.weight, .bold),
-        // The name a view is saved under, and renamed to. The palette
-        // cannot take free text, so this box is where the words come
-        // from and the palette is where the doing happens.
-        ui.searchField("Name this view", .view_name),
-        ui.label(app.view_note.items).set(.role, .caption),
+        // Reach and grouping below the list and folded away.
+        //
+        // Both are set once and then left; the list is read all the
+        // time. Above and open, they pushed the list down the rail
+        // and left it five rows tall in a window with room for
+        // twenty. Everything in a rail is competing for the same
+        // height, and a control nobody is touching should not win.
+        // Grown to the rail's width: an expander sizes its header to
+        // its title and nothing else, which came out 0 px wide here
+        // and failed zui's own audit against WCAG 2.5.8's 24 x 24
+        // minimum. A header nobody can hit is a section nobody can
+        // open.
+        ui.expander("How the map is drawn", .map_options_open).set(.width, .grow).mount(.{
+            ui.column().set(.gap, .xs).mount(.{
+                ui.label("Show around the selection").set(.role, .caption),
+                ui.dropdown("Reach", focus_choices, .pick_focus).set(.width, .grow),
+                ui.label("Group by").set(.role, .caption),
+                ui.dropdown("Group by", group_choices, .pick_group).set(.width, .grow),
+            }),
+        }),
         ui.separator(),
-        // Said out loud, not only shown by fading: fading is invisible
-        // to a screen reader, and a reader who cannot see the map
-        // would have no way of knowing anything was hidden.
-        ui.label(app.filterText(ui)).set(.role, .caption),
-        // The two directions are a ring and a colour on the map, and
-        // neither is anything to a screen reader. This sentence, and
-        // the words on each node in the list, are how they stay apart
-        // without being seen.
-        ui.label(app.traceText(ui)).set(.role, .caption),
+        // Folded away, because naming a view is something somebody
+        // does now and then and the list is something they read all
+        // the time. Open, it was two more fixed-height rows taking
+        // the room the list needed.
+        //
+        // The name box is here because the palette cannot take free
+        // text: this is where the words come from and the palette is
+        // where the saving and renaming happen.
+        ui.expander("Views", .views_open).set(.width, .grow).mount(.{
+            ui.column().set(.gap, .xs).mount(.{
+                ui.searchField("Name this view", .view_name),
+                ui.label(app.view_note.items).set(.role, .caption),
+            }),
+        }),
     });
 }
 
@@ -923,6 +958,26 @@ fn view_area(app: *const App, ui: *Ui) Ui.Of(.column) {
     }
 
     return area.mount(.{
+        // Zoom in, zoom out, frame everything: the three buttons
+        // every canvas puts on itself. The keys and the wheel do the
+        // same, but a control somebody can see is the one they find,
+        // and nobody guesses at a shortcut on a map they have never
+        // opened before.
+        ui.row().set(.gap, .xs).set(.padding, .{ .left = .sm, .right = .sm, .top = .sm }).mount(.{
+            ui.iconButton(zui.icons.lucide.zoom_in, "Zoom in")
+                .set(.variant, .flat)
+                .set(.tooltip, "Zoom in (Ctrl and the wheel, or Ctrl +)")
+                .on(.click, .zoom_in),
+            ui.iconButton(zui.icons.lucide.zoom_out, "Zoom out")
+                .set(.variant, .flat)
+                .set(.tooltip, "Zoom out (Ctrl and the wheel, or Ctrl -)")
+                .on(.click, .zoom_out),
+            ui.iconButton(zui.icons.lucide.maximize, "Frame everything")
+                .set(.variant, .flat)
+                .set(.tooltip, "Frame everything (Shift 1)")
+                .on(.click, .zoom_fit),
+            ui.label(app.zoomNote(ui)).set(.role, .caption),
+        }),
         // The map itself. `custom` hands a rect and the frame over,
         // which is how anything that is not a widget gets drawn, and
         // it is where the canvas takes its own input.
@@ -983,8 +1038,16 @@ pub fn dismissalNote(app: *const App) []const u8 {
 /// without going looking. Filed as z-ui#1123; the colour goes back in
 /// here, through `Context.color`, once a status bar can carry one.
 fn statusBar(app: *const App, ui: *Ui) Ui.Of(.status_bar) {
+    // The filter and the trace are said here rather than in the rail.
+    //
+    // They have to be said somewhere: what a filter hid is invisible
+    // to a screen reader, and so are the rings that tell the two
+    // directions of a trace apart. In the rail they were two more
+    // lines of prose competing with the list for height, in a rail
+    // that was already overfull. The status bar is on every screen
+    // and has the room.
     return ui.statusBar()
-        .set(.left, &.{app.context().name})
+        .set(.left, &.{ app.context().name, app.filterText(ui), app.traceText(ui) })
         .set(.right, &.{ app.snapshotText(ui), app.followText() });
 }
 
@@ -1044,6 +1107,27 @@ pub fn build(app: *App, f: *zui.Ui.Frame) !void {
     if (app.view.dropped) {
         app.view.dropped = false;
         app.keepSelectionThrough(relayoutOnly);
+    }
+
+    // Double clicking a node drills into it, double clicking the
+    // ground comes back out.
+    //
+    // Drilling in means showing that node and what it touches, which
+    // is what the reach picker does; this is the same thing reached
+    // by the gesture canvases use for it, rather than by a dropdown
+    // somebody has to find first. Drilling in when already narrowed
+    // goes one hop further out, so the gesture keeps working instead
+    // of doing nothing the second time.
+    if (app.view.drill) |_| {
+        app.view.drill = null;
+        app.pick_focus = if (app.pick_focus == 0)
+            1
+        else
+            @min(app.pick_focus + 1, focus_choices.len - 1);
+    }
+    if (app.view.drill_out) {
+        app.view.drill_out = false;
+        app.pick_focus = 0;
     }
 
     app.reconnect(f);
@@ -1413,8 +1497,8 @@ fn tableNote(app: *const App) []const u8 {
 /// Keeps the table's rows in step with the snapshot and the sort.
 fn refreshRows(app: *App) void {
     const g = app.snapshot() orelse return;
-    if (table_part.current(&app.table_rows, g, app.table_sort, &app.filter_mask)) return;
-    const next = table_part.build(app.gpa, g, app.table_sort, &app.filter_mask) catch return;
+    if (table_part.current(&app.table_rows, g, app.table_sort, &app.list_mask)) return;
+    const next = table_part.build(app.gpa, g, app.table_sort, &app.list_mask) catch return;
     app.table_rows.deinit(app.gpa);
     app.table_rows = next;
     if (app.table_selection.at >= next.items.items.len) {
@@ -1491,6 +1575,10 @@ fn refreshFilter(app: *App) void {
         std.meta.eql(focus, app.focused)) return;
 
     var next = filter_part.apply(app.gpa, g, &q, app.problems_only, &app.pinned) catch return;
+    // The list keeps the filter's own result; only the map is
+    // narrowed to what the selection touches.
+    app.list_mask.deinit(app.gpa);
+    app.list_mask = next.clone(app.gpa) catch .{};
     if (focus) |origin| app.narrowToFocus(g, &next, origin);
 
     // What somebody has narrowed to is what the window should be full
@@ -2010,8 +2098,8 @@ fn railRow(app: *const App, ui: *Ui, index: usize) Ui.Node {
 /// How many of the machine the list is showing.
 fn shownNote(app: *const App, ui: *Ui) []const u8 {
     const shown = app.table_rows.items.items.len;
-    if (!app.filter_mask.filtering) return ui.fmt("{d} on the map", .{shown});
-    return ui.fmt("{d} of {d} on the map", .{ shown, app.filter_mask.total });
+    if (!app.list_mask.filtering) return ui.fmt("{d} found", .{shown});
+    return ui.fmt("{d} of {d} found", .{ shown, app.list_mask.total });
 }
 
 /// The name of whatever is selected, or null.
@@ -2058,4 +2146,14 @@ fn refreshSides(app: *App) void {
             app.needed_by.append(app.gpa, .{ .node = other, .kind = edge.kind, .guess = guess }) catch return;
         }
     }
+}
+
+/// How far the map is zoomed, as a percentage.
+///
+/// Said out loud because the buttons beside it otherwise give no
+/// sign of having done anything on a map whose nodes are already
+/// small, and because somebody who has zoomed a long way in wants to
+/// know how far out they have to come back.
+fn zoomNote(app: *const App, ui: *Ui) []const u8 {
+    return ui.fmt("{d:.0}%", .{app.view.zoom * 100});
 }
