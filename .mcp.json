@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "clarusjs-inspo": {
+      "type": "http",
+      "url": "https://inspo.clarusjs.com/mcp"
+    }
+  }
+}

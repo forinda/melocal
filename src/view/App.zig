@@ -9,6 +9,7 @@ const std = @import("std");
 const zui = @import("zui");
 const Docker = @import("../docker/Client.zig");
 const model = @import("../docker/model.zig");
+const graph_model = @import("../graph/model.zig");
 const events = @import("../docker/events.zig");
 const commands = @import("commands.zig");
 const settings = @import("../store/settings.zig");
@@ -20,6 +21,7 @@ const infer = @import("../graph/infer.zig");
 const links = @import("parts/links.zig");
 const canvas_part = @import("parts/canvas.zig");
 const table_part = @import("parts/table.zig");
+const status_part = @import("parts/status.zig");
 const filter_part = @import("parts/filter.zig");
 const trace_part = @import("parts/trace.zig");
 const views_part = @import("parts/views.zig");
@@ -248,6 +250,36 @@ table_rows: table_part.Rows = .{},
 collapsed: std.StringHashMapUnmanaged(void) = .empty,
 /// Whether the first machine has been listed yet.
 started: bool = false,
+/// What the selected node needs, and what needs it.
+///
+/// Rebuilt when the selection moves. Two lists rather than one,
+/// because which way a link goes is the question somebody is asking
+/// when they look at the panel at all, and a flat list of every link
+/// on the machine never answers it.
+needs: std.ArrayList(Side) = .empty,
+needed_by: std.ArrayList(Side) = .empty,
+/// Which row of each is picked.
+pick_need: usize = 0,
+pick_needed_by: usize = 0,
+/// Which node those two were built for.
+sides_of: ?usize = null,
+
+/// The two colours the shell's panels are drawn with, copied off the
+/// frame's theme each frame.
+///
+/// A screen function has no frame, so it cannot read the theme, and a
+/// style literal needs real colours rather than role names. Copying
+/// them here is how a panel gets a surface that follows a light or
+/// dark theme instead of a hard-coded grey.
+panel_fill: zui.Color = .hex(0x000000),
+panel_line: zui.Color = .hex(0x000000),
+
+/// Which row of the rail's list is picked.
+rail_pick: usize = 0,
+/// What that was last frame, so a move can be told from a repeat.
+rail_shown: usize = 0,
+/// The same for the table's own selection.
+table_shown: usize = 0,
 /// How far the map reaches around the selection: 0 is everything.
 ///
 /// One hop by default. Nothing is selected on the first frame, so it
@@ -265,6 +297,16 @@ selected_link: usize = 0,
 /// The last event, for the status line: proof the stream is live.
 last_event: [96]u8 = undefined,
 last_event_len: usize = 0,
+
+/// One end of a link the selected node has.
+pub const Side = struct {
+    /// The other end, by its index in the snapshot.
+    node: usize,
+    /// What the link is: mounts, uses, joins.
+    kind: graph_model.EdgeKind,
+    /// Whether melocal worked this link out rather than being told.
+    guess: bool,
+};
 
 /// What `saveSettings` compares frame to frame.
 ///
@@ -398,6 +440,8 @@ pub fn deinit(app: *App) void {
     app.filter_query.deinit(app.gpa);
     app.group_label.deinit(app.gpa);
     app.view_name.deinit(app.gpa);
+    app.needs.deinit(app.gpa);
+    app.needed_by.deinit(app.gpa);
     app.view_note.deinit(app.gpa);
     var pins = app.pinned.keyIterator();
     while (pins.next()) |key| app.gpa.free(key.*);
@@ -710,6 +754,9 @@ fn screen(app: *const App, ui: *Ui) void {
 /// sit beside the name rather than under it for the same reason.
 fn header(app: *const App, ui: *Ui) Ui.Of(.row) {
     const c = app.counts;
+    // A row, not a panel: only a panel takes a style, and what this
+    // would use one for is a line underneath, which the canvas's own
+    // top edge already draws.
     const bar = ui.row()
         .set(.padding, .{ .top = .md, .bottom = .md, .left = .lg, .right = .lg })
         .set(.gap, .lg)
@@ -758,11 +805,20 @@ fn header(app: *const App, ui: *Ui) Ui.Of(.row) {
 /// Everything stacked and full width, which is what a narrow column
 /// is for: the three pickers used to sit in a row that had to wrap,
 /// and a wrapping row is a row that did not fit.
-fn rail(app: *const App, ui: *Ui) Ui.Of(.column) {
-    const column = ui.column()
+fn rail(app: *const App, ui: *Ui) Ui.Of(.panel) {
+    // A panel, not a column: only a panel takes a style, and a style
+    // is how the rail gets a surface of its own so it reads as a rail
+    // rather than as the left quarter of the canvas. The title is
+    // empty because the rail's own headings say more than one word
+    // over all of them would.
+    const column = ui.panel("")
         .set(.height, .grow)
         .set(.padding, .all(.lg))
-        .set(.gap, .sm);
+        .set(.gap, .sm)
+        .set(.style, .{
+        .background = .{ .solid = app.panel_fill },
+        .border = .{ .sides = .{ 0, 1, 0, 0 }, .paint = .{ .solid = app.panel_line } },
+    });
 
     if (!app.engine.up) return column.mount(.{
         ui.label("Nothing to filter until an engine answers.").set(.role, .caption),
@@ -792,6 +848,19 @@ fn rail(app: *const App, ui: *Ui) Ui.Of(.column) {
         ui.separator(),
         ui.label("Group by").set(.role, .caption).set(.weight, .bold),
         ui.dropdown("Group by", group_choices, .pick_group).set(.width, .grow),
+        ui.separator(),
+        // What is on the map, as a list, picked together with it.
+        //
+        // A map on its own makes somebody hunt: the names do not fit
+        // in a box at map scale, so the only way to find one is to
+        // move the pointer over everything. A list beside it names
+        // them all, and picking in either shows it in both. Every
+        // tool that draws a map of anything does this, from a store
+        // locator to a service map.
+        ui.label(app.shownNote(ui)).set(.role, .caption).set(.weight, .bold),
+        ui.list(app.table_rows.items.items.len, .rail_pick, railRow)
+            .set(.label, "What is on the map")
+            .set(.height, .grow),
         ui.separator(),
         ui.label("Views").set(.role, .caption).set(.weight, .bold),
         // The name a view is saved under, and renamed to. The palette
@@ -957,6 +1026,8 @@ pub fn build(app: *App, f: *zui.Ui.Frame) !void {
     // Kept so `update`, which has no frame, can time a save on the same
     // clock as everything else.
     app.last_frame_ms = f.time_ms;
+    app.panel_fill = f.theme.colors.surface;
+    app.panel_line = f.theme.colors.border;
 
     // A group whose title was pressed last frame. Done here rather
     // than where the press was seen, because laying the map out again
@@ -989,6 +1060,7 @@ pub fn build(app: *App, f: *zui.Ui.Frame) !void {
     app.refreshTrace();
     app.refreshRows();
     app.syncSelection();
+    app.refreshSides();
     // The table has to exist before the screen is built, because the
     // palette's rows point at it.
     app.buildCommands();
@@ -1355,26 +1427,44 @@ fn refreshRows(app: *App) void {
 /// a panel that disagreed with the view beside it would be a bug
 /// somebody would have to learn to live with.
 fn syncSelection(app: *App) void {
-    const g = app.snapshot() orelse return;
+    _ = app.snapshot() orelse return;
     const p = if (app.placement) |*it| it else return;
+    const rows = app.table_rows.items.items;
 
-    if (app.show_table) {
-        if (app.table_selection.at >= app.table_rows.items.items.len) return;
-        const node = app.table_rows.items.items[app.table_selection.at].node;
-        app.view.selected = p.boxOfNode(node);
-        return;
-    }
-
-    const box = app.view.selected orelse return;
-    if (box >= p.boxes.items.len) return;
-    const node = p.boxes.items[box].node;
-    for (app.table_rows.items.items, 0..) |row, i| {
-        if (row.node == node) {
+    // Three places can hold the selection now: the map, the table,
+    // and the rail's list of what is shown. Whichever of them moved
+    // since the last frame is the one that meant it, and the other
+    // two are told. Without the "since the last frame" part they
+    // fight: each would keep writing its own idea back over the
+    // others and the selection would never move at all.
+    if (app.rail_pick != app.rail_shown and app.rail_pick < rows.len) {
+        app.selectRow(app.rail_pick, p);
+    } else if (app.show_table and app.table_selection.at != app.table_shown and
+        app.table_selection.at < rows.len)
+    {
+        app.selectRow(app.table_selection.at, p);
+    } else if (app.view.selected) |box| {
+        // The map moved, or nothing did.
+        if (box >= p.boxes.items.len) return;
+        const node = p.boxes.items[box].node;
+        for (rows, 0..) |row, i| {
+            if (row.node != node) continue;
             app.table_selection = .{ .at = i, .anchor = i };
-            return;
+            app.rail_pick = i;
+            break;
         }
     }
-    _ = g;
+
+    app.rail_shown = app.rail_pick;
+    app.table_shown = app.table_selection.at;
+}
+
+/// Points the map and both lists at one row.
+fn selectRow(app: *App, at: usize, p: *const canvas_part.Placement) void {
+    const node = app.table_rows.items.items[at].node;
+    app.view.selected = p.boxOfNode(node);
+    app.table_selection = .{ .at = at, .anchor = at };
+    app.rail_pick = at;
 }
 
 /// Opens the table instead of the map when the map would be a wall.
@@ -1900,4 +1990,72 @@ fn carryMovesOver(app: *App) void {
     const into = if (app.focus_memory) |*m| m else return;
     var it = from.moved.iterator();
     while (it.next()) |e| _ = into.nudge(e.key_ptr.*, e.value_ptr.*) catch {};
+}
+
+/// One row of the rail's list: what it is called, and what it is.
+fn railRow(app: *const App, ui: *Ui, index: usize) Ui.Node {
+    const g = app.snapshot() orelse return ui.label("").node();
+    const rows = app.table_rows.items.items;
+    if (index >= rows.len) return ui.label("").node();
+    const node = g.nodes.items[rows[index].node];
+
+    // The status word only when it is worth saying. "ok" on every row
+    // of a list is a column of the word "ok", which says nothing and
+    // takes the room the name needed.
+    const look = status_part.look(node.status);
+    if (node.status == .ok) return ui.label(node.name).node();
+    return ui.label(ui.fmt("{s} · {s}", .{ node.name, look.word })).node();
+}
+
+/// How many of the machine the list is showing.
+fn shownNote(app: *const App, ui: *Ui) []const u8 {
+    const shown = app.table_rows.items.items.len;
+    if (!app.filter_mask.filtering) return ui.fmt("{d} on the map", .{shown});
+    return ui.fmt("{d} of {d} on the map", .{ shown, app.filter_mask.total });
+}
+
+/// The name of whatever is selected, or null.
+pub fn selectedName(app: *const App) ?[]const u8 {
+    const g = app.snapshot() orelse return null;
+    const node = app.selectedNode() orelse return null;
+    if (node >= g.nodes.items.len) return null;
+    return g.nodes.items[node].name;
+}
+
+/// What the panel says above the two lists.
+pub fn sidesNote(app: *const App, ui: *Ui) []const u8 {
+    const g = app.snapshot() orelse return "";
+    const node = app.selectedNode() orelse return "";
+    if (node >= g.nodes.items.len) return "";
+    const it = g.nodes.items[node];
+    const look = status_part.look(it.status);
+    if (it.status == .ok) return ui.fmt("{s}", .{it.kind});
+    return ui.fmt("{s} · {s}", .{ it.kind, look.word });
+}
+
+/// Rebuilds the two lists when the selection moves.
+fn refreshSides(app: *App) void {
+    const node = app.selectedNode();
+    if (std.meta.eql(node, app.sides_of)) return;
+    app.sides_of = node;
+    app.needs.clearRetainingCapacity();
+    app.needed_by.clearRetainingCapacity();
+    app.pick_need = 0;
+    app.pick_needed_by = 0;
+
+    const g = app.snapshot() orelse return;
+    const at = node orelse return;
+    if (at >= g.nodes.items.len) return;
+    const id = g.nodes.items[at].id;
+
+    for (g.edges.items) |edge| {
+        const guess = edge.confidence == .inferred;
+        if (std.mem.eql(u8, edge.from, id)) {
+            const other = g.by_id.get(edge.to) orelse continue;
+            app.needs.append(app.gpa, .{ .node = other, .kind = edge.kind, .guess = guess }) catch return;
+        } else if (std.mem.eql(u8, edge.to, id)) {
+            const other = g.by_id.get(edge.from) orelse continue;
+            app.needed_by.append(app.gpa, .{ .node = other, .kind = edge.kind, .guess = guess }) catch return;
+        }
+    }
 }
