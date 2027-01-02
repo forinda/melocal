@@ -344,7 +344,7 @@ test "the shell has a canvas, a panel that can be hidden, and a status bar" {
     // The map: the links panel is the map's and the table's
     // furniture, and melocal opens on the overview, where it would
     // have nothing to say.
-    app.nav_pick = @intFromEnum(Page.map);
+    app.nav_pick = @backingInt(Page.map);
 
     try ui.run(testing.io, &w, &app, build);
 
@@ -692,7 +692,7 @@ test "the window is drawn and accessible on a HiDPI screen too" {
     // The map, not the screen melocal opens on: the overview answers
     // "is anything wrong", which is the first question, and the map
     // answers "what is this attached to", which is the third.
-    app.nav_pick = @intFromEnum(Page.map);
+    app.nav_pick = @backingInt(Page.map);
 
     try ui.run(testing.io, &w, &app, build);
 
@@ -725,7 +725,7 @@ test "the map is given a rect to draw in" {
     // The map, not the screen melocal opens on: the overview answers
     // "is anything wrong", which is the first question, and the map
     // answers "what is this attached to", which is the third.
-    app.nav_pick = @intFromEnum(Page.map);
+    app.nav_pick = @backingInt(Page.map);
 
     try ui.run(testing.io, &w, &app, build);
 
@@ -754,7 +754,7 @@ test "the map is a list of nodes to a screen reader, not a picture" {
 
     // The map, not the screen melocal opens on: the overview is
     // where it starts now, and this test is about the map.
-    app.nav_pick = @intFromEnum(Page.map);
+    app.nav_pick = @backingInt(Page.map);
     if (!app.engine.up) return error.SkipZigTest;
 
     try ui.run(testing.io, &w, &app, build);
@@ -809,7 +809,7 @@ test "a bad node says why on the map, not only in the panel" {
 
     // The map, not the screen melocal opens on: the overview is
     // where it starts now, and this test is about the map.
-    app.nav_pick = @intFromEnum(Page.map);
+    app.nav_pick = @backingInt(Page.map);
 
     // A map of one failed container, built by hand so the test does not
     // need a broken container on the real machine.
@@ -920,7 +920,7 @@ test "the table is a grid with titled columns and a row for every node" {
     defer app.deinit();
     // The map's own fallback to a table, which is what these tests
     // are about: melocal opens on the overview, which is neither.
-    app.nav_pick = @intFromEnum(Page.map);
+    app.nav_pick = @backingInt(Page.map);
     app.show_table = true;
     app.view_chosen = true;
 
@@ -958,7 +958,7 @@ test "a row and a box on the map are the same node" {
     defer app.deinit();
     // The map's own fallback to a table, which is what these tests
     // are about: melocal opens on the overview, which is neither.
-    app.nav_pick = @intFromEnum(Page.map);
+    app.nav_pick = @backingInt(Page.map);
     app.show_table = true;
     app.view_chosen = true;
 
@@ -994,7 +994,7 @@ test "a machine too big for the map opens the table, and says why" {
 
     // The map, because the note this checks for is the map's own
     // explanation of why it gave way to a table.
-    app.nav_pick = @intFromEnum(Page.map);
+    app.nav_pick = @backingInt(Page.map);
 
     try ui.run(testing.io, &w, &app, build);
 
@@ -1025,7 +1025,7 @@ test "a machine the map can hold opens the map" {
 
     // The map, not the screen melocal opens on: the overview is
     // where it starts now, and this test is about the map.
-    app.nav_pick = @intFromEnum(Page.map);
+    app.nav_pick = @backingInt(Page.map);
 
     try ui.run(testing.io, &w, &app, build);
     try testing.expect(!app.show_table);
@@ -1154,9 +1154,8 @@ test "nothing is drawn outside the window" {
             // edge a hair past the window and that is not a bug.
             if (n.bounds.x + n.bounds.w > right + 1) {
                 std.debug.print("at {d}x{d} scale {d}: {s} \"{s}\" x={d:.0} w={d:.0} ends at {d:.0}, past {d:.0}\n", .{
-                    size.w,        size.h,        size.scale, @tagName(n.role), n.label,
-                    n.bounds.x,    n.bounds.w,
-                    n.bounds.x + n.bounds.w, right,
+                    size.w,     size.h,     size.scale,              @tagName(n.role), n.label,
+                    n.bounds.x, n.bounds.w, n.bounds.x + n.bounds.w, right,
                 });
                 return error.DrawnOutsideTheWindow;
             }
@@ -1177,7 +1176,7 @@ test "the table's columns fit the space the table is given" {
     defer app.deinit();
     // The map's own fallback to a table, which is what these tests
     // are about: melocal opens on the overview, which is neither.
-    app.nav_pick = @intFromEnum(Page.map);
+    app.nav_pick = @backingInt(Page.map);
     app.show_table = true;
     app.view_chosen = true;
 
@@ -1343,7 +1342,7 @@ test "the wheel pans the map and Ctrl with the wheel zooms it" {
     defer app.deinit();
     // The map: melocal opens on the overview, and a wheel over the
     // overview is not what this is about.
-    app.nav_pick = @intFromEnum(Page.map);
+    app.nav_pick = @backingInt(Page.map);
     app.view_chosen = true;
 
     try ui.run(testing.io, &w, &app, build);
@@ -1388,7 +1387,7 @@ test "Shift and the wheel sends the map sideways" {
     defer app.deinit();
     // The map: melocal opens on the overview, and a wheel over the
     // overview is not what this is about.
-    app.nav_pick = @intFromEnum(Page.map);
+    app.nav_pick = @backingInt(Page.map);
     app.view_chosen = true;
 
     try ui.run(testing.io, &w, &app, build);
